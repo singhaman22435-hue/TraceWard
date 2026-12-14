@@ -268,8 +268,40 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
         </div>
       </main>
 
+      <section
+        aria-label="Frequently Asked Questions"
+        className="max-w-6xl w-full mx-auto pb-8 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4"
+      >
+        {[
+          {
+            q: "What does TraceWard audit?",
+            a: "TLS certificates, HSTS, CSP, CORS, SPF/DMARC DNS records, plus domain-verified .env and .git exposure checks.",
+          },
+          {
+            q: "How does live threat detection work?",
+            a: "Connect a fail-open API key to stream login bursts, SQLi/XSS probes, and 5xx spikes in real time over SSE.",
+          },
+          {
+            q: "Which stacks have Fix Guides?",
+            a: "Copy-paste patches tailored for Next.js, Express, Nginx, WordPress, Cloudflare, and generic backends.",
+          },
+          {
+            q: "Is TraceWard free to test?",
+            a: "Yes — open developer beta is free to test live, or self-host via Docker with PostgreSQL or SQLite.",
+          },
+        ].map((item) => (
+          <div
+            key={item.q}
+            className="rounded-xl border border-white/[0.08] bg-[#11141b]/70 p-4 space-y-1.5"
+          >
+            <h2 className="text-xs font-semibold text-zinc-100">{item.q}</h2>
+            <p className="text-xs text-zinc-400 leading-relaxed">{item.a}</p>
+          </div>
+        ))}
+      </section>
+
       <footer className="max-w-6xl w-full mx-auto text-xs text-zinc-400 flex flex-wrap items-center justify-between gap-2 pt-4 border-t border-white/[0.06]">
-        <span>Self-hosted SQLite · Scrypt + HMAC Sessions</span>
+        <span>PostgreSQL / SQLite · Scrypt + HMAC Sessions</span>
         <span>SSRF-Protected Scanner &amp; Fail-Open SDK</span>
       </footer>
     </div>
