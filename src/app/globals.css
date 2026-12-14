@@ -1,0 +1,178 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --sg-canvas: #070b14;
+  --sg-panel: #0d1322;
+  --sg-elevated: #131b2e;
+  --sg-border: rgba(148, 163, 184, 0.14);
+  --sg-border-strong: rgba(148, 163, 184, 0.24);
+}
+
+body {
+  background-color: var(--sg-canvas);
+  color: #f1f5f9;
+  font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.sg-grid-bg {
+  background-color: #070b14;
+  background-image:
+    radial-gradient(ellipse 65% 50% at 18% 18%, rgba(37, 99, 235, 0.18), transparent 60%),
+    radial-gradient(ellipse 55% 45% at 85% 75%, rgba(16, 185, 129, 0.11), transparent 60%),
+    linear-gradient(to right, rgba(148, 163, 184, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.04) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px;
+}
+
+.sg-app-bg {
+  background-color: #070b14;
+  background-image:
+    radial-gradient(ellipse 70% 40% at 60% -10%, rgba(37, 99, 235, 0.12), transparent 60%),
+    radial-gradient(ellipse 50% 35% at 95% 10%, rgba(139, 92, 246, 0.08), transparent 55%);
+}
+
+/* Native <dialog> modal scroll containment & backdrop */
+dialog.sg-modal:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  border: 1px solid var(--sg-border-strong);
+  border-radius: 0.75rem;
+  background-color: var(--sg-panel);
+  color: #f1f5f9;
+  padding: 0;
+  max-width: min(92vw, 44rem);
+  width: 100%;
+  max-height: 88vh;
+  overflow-y: auto;
+  box-shadow: 0 24px 64px -12px rgba(0, 0, 0, 0.85);
+}
+
+dialog.sg-drawer:modal {
+  overscroll-behavior: contain;
+  margin: 0;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: min(20rem, 84vw);
+  max-width: 100vw;
+  height: 100svh;
+  max-height: 100svh;
+  border: 0;
+  border-right: 1px solid var(--sg-border-strong);
+  border-radius: 0;
+  background-color: var(--sg-panel);
+  color: #f1f5f9;
+  padding: 0;
+  overflow-y: auto;
+}
+
+dialog::backdrop {
+  background-color: rgba(2, 6, 17, 0.76);
+  backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Responsive container-query tables */
+.table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(480px, 70vh);
+  container-type: inline-size;
+  border: 1px solid var(--sg-border);
+  border-radius: 0.625rem;
+  background-color: #0a101d;
+}
+
+.sg-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.8125rem;
+}
+
+.sg-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background-color: #11192c;
+}
+
+.sg-table th,
+.sg-table td {
+  padding: 0.65rem 0.875rem;
+  text-align: left;
+  border-bottom: 1px solid var(--sg-border);
+  vertical-align: top;
+}
+
+.sg-table tbody tr:last-child th,
+.sg-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.sg-table tbody tr:hover td,
+.sg-table tbody tr:hover th {
+  background-color: rgba(59, 130, 246, 0.05);
+}
+
+.sg-table th {
+  font-weight: 600;
+  font-size: 0.6875rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #94a3b8;
+}
+
+.sg-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background-color: #0a101d;
+  color: #f8fafc;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: 0.8125rem;
+}
+
+@container (width < 600px) {
+  .sg-table,
+  .sg-table thead,
+  .sg-table tbody,
+  .sg-table tr,
+  .sg-table th,
+  .sg-table td {
+    display: block;
+  }
+
+  .sg-table thead {
+    display: none;
+  }
+
+  .sg-table tr {
+    margin-block-end: 0.625rem;
+    border: 1px solid var(--sg-border);
+    border-radius: 0.5rem;
+    background-color: var(--sg-panel);
+  }
+
+  .sg-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background-color: #131b2e;
+    border-radius: 0.5rem 0.5rem 0 0;
+  }
+
+  .sg-table td[data-label]::before {
+    content: attr(data-label) ": ";
+    font-weight: 600;
+    color: #94a3b8;
+  }
+}

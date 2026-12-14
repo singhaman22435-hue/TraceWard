@@ -1,0 +1,16 @@
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+.env*.local
+.neon
+pgdata/
+*.log
+coverage/
+.neon

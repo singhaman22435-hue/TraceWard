@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: traceward
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_EMAILS
+        sync: false
+      - key: TRACEWARD_RETENTION_DAYS
+        value: "30"
+      - key: TRUST_CLOUDFLARE
+        value: "0"

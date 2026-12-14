@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-traceward}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-traceward_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-traceward}
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-traceward} -d ${POSTGRES_DB:-traceward}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  traceward:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      # Defaults to the local Docker Postgres container; override DATABASE_URL with your CockroachDB Cloud URI if preferred
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-traceward}:${POSTGRES_PASSWORD:-traceward_change_me}@postgres:5432/${POSTGRES_DB:-traceward}?sslmode=disable}
+      DATABASE_PATH: /app/data/traceward.db
+      TRACEWARD_RETENTION_DAYS: ${TRACEWARD_RETENTION_DAYS:-30}
+      AUTH_SECRET: ${AUTH_SECRET:-change-this-in-production-min-32-chars}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
