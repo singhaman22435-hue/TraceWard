@@ -211,6 +211,36 @@ interface AdminOverviewData {
 
 type NavView = "overview" | "audit" | "threats" | "connect" | "outbox" | "security" | "admin";
 
+const VALID_VIEWS: ReadonlyArray<NavView> = [
+  "overview",
+  "audit",
+  "threats",
+  "connect",
+  "outbox",
+  "security",
+  "admin",
+];
+
+function readRouteFromUrl(isPlatformAdmin: boolean): { view: NavView; assetId: string | null } {
+  if (typeof window === "undefined") return { view: "overview", assetId: null };
+  const sp = new URLSearchParams(window.location.search);
+  const rawView = sp.get("view") as NavView | null;
+  const view: NavView =
+    rawView && VALID_VIEWS.includes(rawView) && (rawView !== "admin" || isPlatformAdmin)
+      ? rawView
+      : "overview";
+  const assetId = sp.get("asset")?.trim() || null;
+  return { view, assetId };
+}
+
+function buildDashboardUrl(view: NavView, assetId: string | null): string {
+  const sp = new URLSearchParams();
+  if (view !== "overview") sp.set("view", view);
+  if (assetId) sp.set("asset", assetId);
+  const qs = sp.toString();
+  return qs ? `/?${qs}` : "/";
+}
+
 const SEVERITY_PILL: Record<string, string> = {
   critical: "bg-rose-500/20 text-rose-300 border-rose-500/40",
   high: "bg-orange-500/20 text-orange-300 border-orange-500/40",
@@ -457,6 +487,82 @@ export function SentinelDashboard({
     [loadAssets, loadOutbox, loadAssetDetail]
   );
 
+  const navigateTo = useCallback(
+    (nextView: NavView, nextAssetId?: string | null) => {
+      const resolvedView =
+        nextView === "admin" && !initialUser.isPlatformAdmin ? "overview" : nextView;
+      const resolvedAsset = nextAssetId !== undefined ? nextAssetId : selectedAssetId;
+
+      setMobileNavOpen(false);
+      setAddModalOpen(false);
+      setActiveGuide(null);
+
+      if (
+        resolvedView === activeView &&
+        resolvedAsset === selectedAssetId &&
+        typeof window !== "undefined" &&
+        !window.history.state?.modal
+      ) {
+        return;
+      }
+
+      setActiveView(resolvedView);
+      if (nextAssetId !== undefined) {
+        setSelectedAssetId(nextAssetId);
+      }
+
+      if (typeof window !== "undefined") {
+        const nextUrl = buildDashboardUrl(resolvedView, resolvedAsset);
+        window.history.pushState({ view: resolvedView, assetId: resolvedAsset }, "", nextUrl);
+      }
+    },
+    [activeView, selectedAssetId, initialUser.isPlatformAdmin]
+  );
+
+  // Sync URL query params and support browser Back / Forward across tabs, assets, and modals
+  useEffect(() => {
+    let active = true;
+    const initial = readRouteFromUrl(initialUser.isPlatformAdmin);
+    window.history.replaceState(
+      { view: initial.view, assetId: initial.assetId },
+      "",
+      buildDashboardUrl(initial.view, initial.assetId)
+    );
+    queueMicrotask(() => {
+      if (!active) return;
+      if (initial.view !== "overview") setActiveView(initial.view);
+      if (initial.assetId) setSelectedAssetId(initial.assetId);
+    });
+
+    const onPopState = (event: PopStateEvent) => {
+      const state = event.state as
+        | { view?: NavView; assetId?: string | null; modal?: "add" | "guide" }
+        | null;
+      const fallback = readRouteFromUrl(initialUser.isPlatformAdmin);
+      const nextView =
+        state?.view &&
+        VALID_VIEWS.includes(state.view) &&
+        (state.view !== "admin" || initialUser.isPlatformAdmin)
+          ? state.view
+          : fallback.view;
+      const nextAsset = state && "assetId" in state ? (state.assetId ?? null) : fallback.assetId;
+
+      setActiveView(nextView);
+      if (nextAsset !== undefined) {
+        setSelectedAssetId(nextAsset);
+      }
+      setMobileNavOpen(false);
+      if (state?.modal !== "add") setAddModalOpen(false);
+      if (state?.modal !== "guide") setActiveGuide(null);
+    };
+
+    window.addEventListener("popstate", onPopState);
+    return () => {
+      active = false;
+      window.removeEventListener("popstate", onPopState);
+    };
+  }, [initialUser.isPlatformAdmin]);
+
   useEffect(() => {
     let cancelled = false;
     async function init() {
@@ -469,9 +575,19 @@ export function SentinelDashboard({
         const data = await assetsRes.json();
         const list: AssetSummary[] = data.assets ?? [];
         setAssets(list);
-        setSelectedAssetId((prev) =>
-          prev && list.some((a) => a.id === prev) ? prev : (list[0]?.id ?? null)
-        );
+        setSelectedAssetId((prev) => {
+          const resolved =
+            prev && list.some((a) => a.id === prev) ? prev : (list[0]?.id ?? null);
+          if (typeof window !== "undefined") {
+            const cur = readRouteFromUrl(initialUser.isPlatformAdmin);
+            window.history.replaceState(
+              { view: cur.view, assetId: resolved, modal: window.history.state?.modal },
+              "",
+              buildDashboardUrl(cur.view, resolved)
+            );
+          }
+          return resolved;
+        });
       }
       if (outboxRes.ok) {
         const data = await outboxRes.json();
@@ -482,7 +598,7 @@ export function SentinelDashboard({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [initialUser.isPlatformAdmin]);
 
   useEffect(() => {
     if (!selectedAssetId) return;
@@ -676,11 +792,44 @@ export function SentinelDashboard({
     );
   }, [assetDetail?.events, threatSearch]);
 
+  function openAddModal() {
+    setMobileNavOpen(false);
+    setAddModalOpen(true);
+    if (typeof window !== "undefined" && window.history.state?.modal !== "add") {
+      window.history.pushState(
+        { view: activeView, assetId: selectedAssetId, modal: "add" },
+        "",
+        buildDashboardUrl(activeView, selectedAssetId)
+      );
+    }
+  }
+
+  function closeAddModal() {
+    setAddModalOpen(false);
+    if (typeof window !== "undefined" && window.history.state?.modal === "add") {
+      window.history.back();
+    }
+  }
+
   function openFixGuide(fg: { guide: FixGuide; primarySnippet: { label: string; code: string } }) {
     const preferred = currentAsset?.stack_type ?? "Generic";
     const available = Object.keys(fg.guide.snippets);
     setGuideStackTab(available.includes(preferred) ? preferred : (available[0] ?? "Generic"));
     setActiveGuide(fg);
+    if (typeof window !== "undefined" && window.history.state?.modal !== "guide") {
+      window.history.pushState(
+        { view: activeView, assetId: selectedAssetId, modal: "guide" },
+        "",
+        buildDashboardUrl(activeView, selectedAssetId)
+      );
+    }
+  }
+
+  function closeFixGuide() {
+    setActiveGuide(null);
+    if (typeof window !== "undefined" && window.history.state?.modal === "guide") {
+      window.history.back();
+    }
   }
 
   function copyText(text: string, id: string) {
@@ -721,6 +870,13 @@ export function SentinelDashboard({
       });
       await loadAssets();
       setSelectedAssetId(data.asset.id);
+      if (typeof window !== "undefined") {
+        window.history.replaceState(
+          { view: activeView, assetId: data.asset.id },
+          "",
+          buildDashboardUrl(activeView, data.asset.id)
+        );
+      }
     } finally {
       setCreatingAsset(false);
     }
@@ -894,6 +1050,13 @@ export function SentinelDashboard({
     if (res.ok) {
       setSelectedAssetId(null);
       setAssetDetail(null);
+      if (typeof window !== "undefined") {
+        window.history.replaceState(
+          { view: activeView, assetId: null },
+          "",
+          buildDashboardUrl(activeView, null)
+        );
+      }
       await loadAssets();
     }
   }
@@ -1096,6 +1259,9 @@ export function SentinelDashboard({
 
   async function handleLogout() {
     await fetch("/api/auth/logout", { method: "POST" });
+    if (typeof window !== "undefined") {
+      window.history.replaceState(null, "", "/");
+    }
     onLoggedOut();
   }
 
@@ -1220,10 +1386,7 @@ export async function reportSecurityEvent(event) {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => {
-                  setActiveView(item.id);
-                  if (isMobile) setMobileNavOpen(false);
-                }}
+                onClick={() => navigateTo(item.id)}
                 className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition cursor-pointer ${
                   active
                     ? "bg-gradient-to-r from-blue-600/25 to-indigo-600/15 text-white border border-blue-400/35 font-medium shadow-sm"
@@ -1258,10 +1421,7 @@ export async function reportSecurityEvent(event) {
             </span>
             <button
               type="button"
-              onClick={() => {
-                if (isMobile) setMobileNavOpen(false);
-                setAddModalOpen(true);
-              }}
+              onClick={openAddModal}
               className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-400 hover:text-sky-300 cursor-pointer"
             >
               <Plus className="w-3 h-3" />
@@ -1274,10 +1434,7 @@ export async function reportSecurityEvent(event) {
               <p>No sites or APIs connected.</p>
               <button
                 type="button"
-                onClick={() => {
-                  if (isMobile) setMobileNavOpen(false);
-                  setAddModalOpen(true);
-                }}
+                onClick={openAddModal}
                 className="w-full py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
               >
                 Connect Site / App
@@ -1291,13 +1448,14 @@ export async function reportSecurityEvent(event) {
                   <button
                     key={asset.id}
                     type="button"
-                    onClick={() => {
-                      setSelectedAssetId(asset.id);
-                      if (activeView === "admin" || activeView === "security") {
-                        setActiveView("overview");
-                      }
-                      if (isMobile) setMobileNavOpen(false);
-                    }}
+                    onClick={() =>
+                      navigateTo(
+                        activeView === "admin" || activeView === "security"
+                          ? "overview"
+                          : activeView,
+                        asset.id
+                      )
+                    }
                     className={`w-full text-left px-2.5 py-2 rounded-lg border transition cursor-pointer ${
                       active
                         ? "bg-blue-600/15 border-blue-400/35 text-white"
@@ -1474,7 +1632,7 @@ export async function reportSecurityEvent(event) {
             ) : (
               <button
                 type="button"
-                onClick={() => setAddModalOpen(true)}
+                onClick={openAddModal}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -2016,7 +2174,7 @@ export async function reportSecurityEvent(event) {
               </div>
               <button
                 type="button"
-                onClick={() => setAddModalOpen(true)}
+                onClick={openAddModal}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -2123,7 +2281,7 @@ export async function reportSecurityEvent(event) {
                         </h2>
                         <button
                           type="button"
-                          onClick={() => setActiveView("audit")}
+                          onClick={() => navigateTo("audit")}
                           className="text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
                         >
                           View all →
@@ -2180,7 +2338,7 @@ export async function reportSecurityEvent(event) {
                         </h2>
                         <button
                           type="button"
-                          onClick={() => setActiveView("threats")}
+                          onClick={() => navigateTo("threats")}
                           className="text-xs text-sky-400 hover:text-sky-300 cursor-pointer"
                         >
                           View all →
@@ -2264,7 +2422,7 @@ export async function reportSecurityEvent(event) {
                               return (
                                 <tr
                                   key={asset.id}
-                                  onClick={() => setSelectedAssetId(asset.id)}
+                                  onClick={() => navigateTo("overview", asset.id)}
                                   className={`cursor-pointer transition-colors ${
                                     isCurrent ? "bg-blue-500/10" : "hover:bg-white/[0.03]"
                                   }`}
@@ -3200,7 +3358,7 @@ export async function reportSecurityEvent(event) {
       {/* Add Asset Modal */}
       <ModalDialog
         open={addModalOpen}
-        onClose={() => setAddModalOpen(false)}
+        onClose={closeAddModal}
         title="Connect Website or App"
       >
         <form onSubmit={handleCreateAsset} className="space-y-4">
@@ -3316,7 +3474,7 @@ export async function reportSecurityEvent(event) {
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
-              onClick={() => setAddModalOpen(false)}
+              onClick={closeAddModal}
               className="px-4 py-2 rounded-md border border-slate-400/20 text-xs font-medium text-slate-300 hover:bg-white/[0.06] cursor-pointer"
             >
               Cancel
@@ -3335,7 +3493,7 @@ export async function reportSecurityEvent(event) {
       {/* Interactive Fix Guide Modal */}
       <ModalDialog
         open={Boolean(activeGuide)}
-        onClose={() => setActiveGuide(null)}
+        onClose={closeFixGuide}
         title={activeGuide?.guide.title ?? "Fix Guide"}
       >
         {activeGuide && selectedGuideSnippet && (
@@ -3393,7 +3551,7 @@ export async function reportSecurityEvent(event) {
             <div className="flex justify-end pt-2">
               <button
                 type="button"
-                onClick={() => setActiveGuide(null)}
+                onClick={closeFixGuide}
                 className="px-4 py-1.5 rounded-md border border-slate-400/20 hover:bg-white/[0.06] text-xs font-medium text-slate-200 cursor-pointer"
               >
                 Close
