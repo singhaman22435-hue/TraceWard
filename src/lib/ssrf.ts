@@ -260,8 +260,13 @@ function requestWithPinnedIp(
       (res) => {
         const headers = new Headers();
         for (const [k, v] of Object.entries(res.headers)) {
-          if (typeof v === "string") headers.set(k, v);
-          else if (Array.isArray(v)) headers.set(k, v.join(", "));
+          if (typeof v === "string") {
+            headers.set(k, v);
+          } else if (Array.isArray(v)) {
+            for (const item of v) {
+              headers.append(k, item);
+            }
+          }
         }
 
         if (options.method === "HEAD") {

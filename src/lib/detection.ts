@@ -164,6 +164,72 @@ export function signWebhookPayload(secret: string, timestampSec: number, payload
   return `t=${timestampSec},v1=${mac}`;
 }
 
+export function buildWebhookDeliveryPayload(params: {
+  webhookUrl: string;
+  incidentId: string | null;
+  assetId: string;
+  severity: string;
+  title: string;
+  body: string;
+  timestamp: string;
+}): string {
+  const lowerUrl = params.webhookUrl.toLowerCase();
+  const isDiscord =
+    lowerUrl.includes("discord.com/api/webhooks/") ||
+    lowerUrl.includes("discordapp.com/api/webhooks/");
+  const isSlack = lowerUrl.includes("hooks.slack.com/services/");
+
+  if (isDiscord) {
+    const colorMap: Record<string, number> = {
+      critical: 0xf43f5e,
+      high: 0xf97316,
+      medium: 0xf59e0b,
+      low: 0x38bdf8,
+      info: 0x64748b,
+    };
+    return safeJsonStringify(
+      {
+        username: "TraceWard Security",
+        embeds: [
+          {
+            title: params.title,
+            description: params.body,
+            color: colorMap[params.severity] ?? 0x3b82f6,
+            fields: [
+              { name: "Severity", value: params.severity.toUpperCase(), inline: true },
+              { name: "Asset ID", value: params.assetId, inline: true },
+            ],
+            timestamp: params.timestamp,
+          },
+        ],
+      },
+      4096
+    );
+  }
+
+  if (isSlack) {
+    return safeJsonStringify(
+      {
+        text: `[${params.severity.toUpperCase()}] ${params.title}\n${params.body}`,
+      },
+      4096
+    );
+  }
+
+  return safeJsonStringify(
+    {
+      source: "TraceWard",
+      incidentId: params.incidentId,
+      assetId: params.assetId,
+      severity: params.severity,
+      title: params.title,
+      summary: params.body,
+      timestamp: params.timestamp,
+    },
+    4096
+  );
+}
+
 export async function dispatchOptionalWebhook(params: {
   workspaceId: string;
   assetId: string;
@@ -178,18 +244,15 @@ export async function dispatchOptionalWebhook(params: {
   const db = await getDb();
   const createdAt = new Date().toISOString();
   const timestampSec = Math.floor(Date.now() / 1000);
-  const payloadBody = safeJsonStringify(
-    {
-      source: "TraceWard",
-      incidentId: params.incidentId,
-      assetId: params.assetId,
-      severity: params.severity,
-      title: params.title,
-      summary: params.body,
-      timestamp: createdAt,
-    },
-    4096
-  );
+  const payloadBody = buildWebhookDeliveryPayload({
+    webhookUrl: params.webhookUrl,
+    incidentId: params.incidentId,
+    assetId: params.assetId,
+    severity: params.severity,
+    title: params.title,
+    body: params.body,
+    timestamp: createdAt,
+  });
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (params.webhookSecret) {
     headers["x-traceward-signature"] = signWebhookPayload(

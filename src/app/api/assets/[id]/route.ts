@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuthUser } from "@/lib/auth";
@@ -14,6 +15,8 @@ const UpdateAssetSchema = z.object({
   webhookUrl: z.string().trim().max(300).nullable().optional(),
   scanIntervalHours: z.union([z.literal(0), z.literal(1), z.literal(6), z.literal(24)]).optional(),
   bruteForceThreshold: z.number().int().min(3).max(50).optional(),
+  badgeEnabled: z.boolean().optional(),
+  shareReport: z.boolean().optional(),
 });
 
 export async function GET(
@@ -124,6 +127,8 @@ export async function PATCH(
         webhook_url: string | null;
         scan_interval_hours: number;
         brute_force_threshold: number;
+        badge_enabled?: number;
+        public_report_token?: string | null;
       }>(id, user.workspaceId);
 
     if (!existing) {
@@ -152,10 +157,24 @@ export async function PATCH(
       nextWebhook = cleaned;
     }
 
+    const nextBadgeEnabled =
+      parsed.data.badgeEnabled !== undefined
+        ? parsed.data.badgeEnabled
+          ? 1
+          : 0
+        : (existing.badge_enabled ?? 0);
+
+    let nextReportToken = existing.public_report_token ?? null;
+    if (parsed.data.shareReport === true && !nextReportToken) {
+      nextReportToken = `rep_${crypto.randomBytes(16).toString("hex")}`;
+    } else if (parsed.data.shareReport === false) {
+      nextReportToken = null;
+    }
+
     await db
       .prepare(
         `UPDATE assets
-         SET name = ?, stack_type = ?, webhook_url = ?, scan_interval_hours = ?, brute_force_threshold = ?
+         SET name = ?, stack_type = ?, webhook_url = ?, scan_interval_hours = ?, brute_force_threshold = ?, badge_enabled = ?, public_report_token = ?
          WHERE id = ? AND workspace_id = ?`
       )
       .run(
@@ -164,6 +183,8 @@ export async function PATCH(
         nextWebhook,
         parsed.data.scanIntervalHours ?? existing.scan_interval_hours ?? 0,
         parsed.data.bruteForceThreshold ?? existing.brute_force_threshold ?? 5,
+        nextBadgeEnabled,
+        nextReportToken,
         id,
         user.workspaceId
       );

@@ -174,6 +174,438 @@ function getRootDomain(hostname: string): string {
   return parts.slice(-2).join(".");
 }
 
+export function scoreToGrade(score: number): string {
+  if (score >= 95) return "A+";
+  if (score >= 88) return "A";
+  if (score >= 75) return "B";
+  if (score >= 60) return "C";
+  if (score >= 40) return "D";
+  return "F";
+}
+
+export function inspectSetCookieHeaders(setCookieValues: string[], isHttps: boolean): RawFinding[] {
+  if (setCookieValues.length === 0) return [];
+
+  const issues: string[] = [];
+  let hasHighRiskMissingFlag = false;
+
+  for (const raw of setCookieValues.slice(0, 12)) {
+    const cookieName = raw.split("=", 1)[0]?.trim() || "cookie";
+    const lower = raw.toLowerCase();
+    const looksSensitive = /(sess|auth|token|jwt|sid|csrf|login|user)/i.test(cookieName);
+    const missing: string[] = [];
+
+    if (isHttps && !lower.includes("; secure") && !lower.endsWith("secure")) {
+      missing.push("Secure");
+    }
+    if (looksSensitive && !lower.includes("httponly")) {
+      missing.push("HttpOnly");
+      hasHighRiskMissingFlag = true;
+    }
+    if (!lower.includes("samesite=")) {
+      missing.push("SameSite");
+    }
+    if (missing.length > 0) {
+      issues.push(`${cookieName} missing ${missing.join("/")}`);
+    }
+  }
+
+  if (issues.length === 0) return [];
+
+  return [
+    {
+      code: "cookie-security-flags",
+      title: "Cookies missing recommended security flags",
+      category: "Session & Cookies",
+      severity: hasHighRiskMissingFlag ? "medium" : "low",
+      evidence: issues.slice(0, 4).join("; "),
+      remediationSlug: "harden-cookies",
+    },
+  ];
+}
+
+const HTML_SECRET_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: "AWS Access Key ID", regex: /\bAKIA[0-9A-Z]{16}\b/ },
+  { label: "Stripe Live Secret Key", regex: /\bsk_live_[0-9a-zA-Z]{16,}\b/ },
+  { label: "GitHub Personal Access Token", regex: /\b(?:ghp|github_pat)_[0-9a-zA-Z_]{20,}\b/ },
+  { label: "Slack Bot Token", regex: /\bxox[bpa]-[0-9A-Za-z-]{16,}\b/ },
+  { label: "Private Key Block", regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
+];
+
+export function inspectHtmlSecurity(html: string, pageOrigin: string): RawFinding[] {
+  if (!html) return [];
+  const findings: RawFinding[] = [];
+  const isHttps = pageOrigin.startsWith("https://");
+
+  // 1. Accidental client secret leak scan
+  const matchedLabels = HTML_SECRET_PATTERNS.filter((p) => p.regex.test(html)).map((p) => p.label);
+  if (matchedLabels.length > 0) {
+    findings.push({
+      code: "leaked-client-secret",
+      title: "Potential secret or private key exposed in public HTML",
+      category: "Information Disclosure",
+      severity: "critical",
+      evidence: `Detected signature(s) in HTML response: ${matchedLabels.join(", ")}.`,
+      remediationSlug: "rotate-leaked-secret",
+    });
+  }
+
+  // 2. Mixed content (<script src="http://..."> or <iframe src="http://..."> on HTTPS page)
+  if (isHttps) {
+    const mixedMatch = html.match(/<(?:script|iframe)\b[^>]*\bsrc=["'](http:\/\/[^"'>\s]+)["']/i);
+    if (mixedMatch) {
+      findings.push({
+        code: "mixed-content",
+        title: "Active mixed content (http:// script or iframe on HTTPS page)",
+        category: "Transport Security",
+        severity: "high",
+        evidence: `Found insecure resource reference: ${truncateStr(mixedMatch[1], 160)}`,
+        remediationSlug: "fix-mixed-content",
+      });
+    }
+  }
+
+  // 3. External third-party scripts missing Subresource Integrity (integrity=)
+  const scriptTags = html.match(/<script\b[^>]*\bsrc=["']https?:\/\/[^"'>\s]+["'][^>]*>/gi) ?? [];
+  const missingSriHosts: string[] = [];
+  for (const tag of scriptTags.slice(0, 20)) {
+    const srcMatch = tag.match(/\bsrc=["'](https?:\/\/[^"'>\s]+)["']/i);
+    if (!srcMatch) continue;
+    try {
+      const scriptUrl = new URL(srcMatch[1]);
+      if (scriptUrl.origin !== pageOrigin && !/\bintegrity=/i.test(tag)) {
+        missingSriHosts.push(scriptUrl.hostname);
+      }
+    } catch {
+      // Ignore malformed script URL
+    }
+  }
+
+  if (missingSriHosts.length > 0) {
+    const uniqueHosts = Array.from(new Set(missingSriHosts)).slice(0, 4);
+    findings.push({
+      code: "missing-sri",
+      title: "Third-party script tags missing Subresource Integrity (SRI)",
+      category: "Supply Chain",
+      severity: "low",
+      evidence: `External script(s) without integrity attribute on: ${uniqueHosts.join(", ")}`,
+      remediationSlug: "fix-mixed-content",
+    });
+  }
+
+  return findings;
+}
+
+export interface PassiveAuditResult {
+  finalUrl: string;
+  origin: string;
+  hostname: string;
+  responseMs: number;
+  sslDaysRemaining: number | null;
+  findings: RawFinding[];
+  score: number;
+  grade: string;
+  checksSummary: Record<string, unknown>;
+}
+
+export async function runPassiveAudit(rawUrl: string): Promise<PassiveAuditResult> {
+  const findings: RawFinding[] = [];
+  const checksSummary: Record<string, unknown> = {};
+
+  const validated = await assertSafePublicUrl(rawUrl);
+  const targetUrl = validated.url;
+  const hostname = targetUrl.hostname;
+  checksSummary.resolvedIps = validated.resolvedIps;
+
+  const startedMs = Date.now();
+  const mainRes = await safeFetch(targetUrl.toString(), { method: "GET" });
+  const responseMs = Math.max(1, Date.now() - startedMs);
+  checksSummary.httpStatus = mainRes.status;
+  checksSummary.finalUrl = mainRes.finalUrl;
+  checksSummary.responseMs = responseMs;
+
+  const finalParsed = new URL(mainRes.finalUrl);
+  const isHttps = finalParsed.protocol === "https:";
+  if (!isHttps) {
+    findings.push({
+      code: "no-https",
+      title: "Website does not enforce HTTPS",
+      category: "Transport Security",
+      severity: "critical",
+      evidence: `Final URL resolved to ${mainRes.finalUrl} without HTTPS.`,
+      remediationSlug: "enable-https-hsts",
+    });
+  }
+
+  // TLS inspection on port 443 using pinned IP to prevent DNS rebinding
+  const tlsPort = finalParsed.port ? Number(finalParsed.port) : 443;
+  const tlsRes = await inspectTls(hostname, isHttps ? tlsPort : 443, validated.resolvedIps[0]);
+  checksSummary.tls = tlsRes;
+  const sslDaysRemaining = typeof tlsRes.daysRemaining === "number" ? tlsRes.daysRemaining : null;
+
+  if (!tlsRes.ok) {
+    findings.push({
+      code: "tls-unavailable",
+      title: "TLS/HTTPS connection failed",
+      category: "Transport Security",
+      severity: "critical",
+      evidence: tlsRes.error ?? "Unable to establish TLS connection on port 443.",
+      remediationSlug: "tls-certificate",
+    });
+  } else {
+    if (!tlsRes.authorized) {
+      findings.push({
+        code: "tls-untrusted",
+        title: "Untrusted or invalid TLS certificate",
+        category: "Transport Security",
+        severity: "critical",
+        evidence: `Certificate failed trust validation: ${tlsRes.authorizationError ?? "unknown error"}`,
+        remediationSlug: "tls-certificate",
+      });
+    }
+    if (typeof tlsRes.daysRemaining === "number") {
+      if (tlsRes.daysRemaining <= 0) {
+        findings.push({
+          code: "tls-expired",
+          title: "TLS certificate has expired",
+          category: "Transport Security",
+          severity: "critical",
+          evidence: `Certificate expired (${tlsRes.validTo}).`,
+          remediationSlug: "tls-certificate",
+        });
+      } else if (tlsRes.daysRemaining <= 14) {
+        findings.push({
+          code: "tls-expiring-soon",
+          title: "TLS certificate expires soon",
+          category: "Transport Security",
+          severity: "high",
+          evidence: `Certificate expires in ${tlsRes.daysRemaining} day(s) (${tlsRes.validTo}).`,
+          remediationSlug: "tls-certificate",
+        });
+      }
+    }
+    if (tlsRes.protocol === "TLSv1" || tlsRes.protocol === "TLSv1.1") {
+      findings.push({
+        code: "tls-legacy-protocol",
+        title: `Deprecated TLS protocol negotiated (${tlsRes.protocol})`,
+        category: "Transport Security",
+        severity: "high",
+        evidence: `Server negotiated ${tlsRes.protocol}; require TLS 1.2 or TLS 1.3.`,
+        remediationSlug: "tls-certificate",
+      });
+    }
+  }
+
+  // Security headers check
+  const h = mainRes.headers;
+  if (!h.get("strict-transport-security")) {
+    findings.push({
+      code: "missing-hsts",
+      title: "Missing Strict-Transport-Security (HSTS) header",
+      category: "HTTP Headers",
+      severity: "medium",
+      evidence: "Response did not include Strict-Transport-Security.",
+      remediationSlug: "enable-https-hsts",
+    });
+  }
+  if (!h.get("content-security-policy")) {
+    findings.push({
+      code: "missing-csp",
+      title: "Missing Content-Security-Policy (CSP) header",
+      category: "HTTP Headers",
+      severity: "medium",
+      evidence: "Response did not include Content-Security-Policy.",
+      remediationSlug: "add-csp",
+    });
+  }
+  if (!h.get("x-content-type-options")) {
+    findings.push({
+      code: "missing-xcto",
+      title: "Missing X-Content-Type-Options: nosniff",
+      category: "HTTP Headers",
+      severity: "low",
+      evidence: "Response lacked X-Content-Type-Options header.",
+      remediationSlug: "harden-browser-headers",
+    });
+  }
+  const csp = h.get("content-security-policy") ?? "";
+  if (!h.get("x-frame-options") && !csp.toLowerCase().includes("frame-ancestors")) {
+    findings.push({
+      code: "missing-clickjacking-protection",
+      title: "Missing clickjacking protection (X-Frame-Options / frame-ancestors)",
+      category: "HTTP Headers",
+      severity: "medium",
+      evidence: "Neither X-Frame-Options nor CSP frame-ancestors was set.",
+      remediationSlug: "harden-browser-headers",
+    });
+  }
+  if (!h.get("referrer-policy")) {
+    findings.push({
+      code: "missing-referrer-policy",
+      title: "Missing Referrer-Policy header",
+      category: "HTTP Headers",
+      severity: "low",
+      evidence: "Response lacked Referrer-Policy header.",
+      remediationSlug: "harden-browser-headers",
+    });
+  }
+  if (!h.get("permissions-policy")) {
+    findings.push({
+      code: "missing-permissions-policy",
+      title: "Missing Permissions-Policy header",
+      category: "HTTP Headers",
+      severity: "info",
+      evidence: "Response did not restrict browser features via Permissions-Policy.",
+      remediationSlug: "harden-browser-headers",
+    });
+  }
+  if (!h.get("cross-origin-opener-policy")) {
+    findings.push({
+      code: "missing-coop",
+      title: "Missing Cross-Origin-Opener-Policy (COOP) header",
+      category: "HTTP Headers",
+      severity: "info",
+      evidence: "Response lacked Cross-Origin-Opener-Policy isolation header.",
+      remediationSlug: "harden-browser-headers",
+    });
+  }
+  const poweredBy = h.get("x-powered-by");
+  const serverHeader = h.get("server");
+  if (poweredBy || (serverHeader && /\d+\.\d+/.test(serverHeader))) {
+    findings.push({
+      code: "server-banner-exposed",
+      title: "Detailed server/framework version header exposed",
+      category: "Information Disclosure",
+      severity: "low",
+      evidence: `Exposed headers: ${[
+        poweredBy ? `X-Powered-By: ${poweredBy}` : "",
+        serverHeader ? `Server: ${serverHeader}` : "",
+      ]
+        .filter(Boolean)
+        .join(", ")}`,
+      remediationSlug: "hide-server-banner",
+    });
+  }
+
+  // Cookie security flag audit
+  const setCookieValues =
+    typeof h.getSetCookie === "function"
+      ? h.getSetCookie()
+      : h.get("set-cookie")
+        ? [h.get("set-cookie") as string]
+        : [];
+  findings.push(...inspectSetCookieHeaders(setCookieValues, isHttps));
+
+  // HTML client secret leak, mixed content & SRI audit
+  findings.push(...inspectHtmlSecurity(mainRes.bodyText, finalParsed.origin));
+
+  // CORS Reflection Check + security.txt + DNS checks in parallel
+  const rootDomain = getRootDomain(hostname);
+  const [corsFinding, secTxtResult, txtRoot, dmarcRecords, caaRecords] = await Promise.all([
+    safeFetch(mainRes.finalUrl, {
+      method: "GET",
+      headers: { Origin: "https://evil-check.example" },
+      followRedirects: false,
+      timeoutMs: 4500,
+    })
+      .then((corsRes) => {
+        const acao = corsRes.headers.get("access-control-allow-origin");
+        const acac = corsRes.headers.get("access-control-allow-credentials");
+        if (acao === "https://evil-check.example" && acac?.toLowerCase() === "true") {
+          return {
+            code: "permissive-cors-credentials",
+            title: "Dangerous CORS origin reflection with credentials enabled",
+            category: "Access Control",
+            severity: "high" as const,
+            evidence:
+              "Origin 'https://evil-check.example' was reflected in Access-Control-Allow-Origin alongside Access-Control-Allow-Credentials: true.",
+            remediationSlug: "fix-cors",
+          };
+        }
+        return null;
+      })
+      .catch(() => null),
+    safeFetch(`${finalParsed.origin}/.well-known/security.txt`, {
+      method: "GET",
+      followRedirects: false,
+      timeoutMs: 3500,
+      maxBytes: 8192,
+    })
+      .then((r) => r.status === 200 && /contact:/i.test(r.bodyText))
+      .catch(() => false),
+    withTimeout(dns.resolveTxt(rootDomain), 4000, [] as string[][]),
+    withTimeout(dns.resolveTxt(`_dmarc.${rootDomain}`), 4000, [] as string[][]),
+    withTimeout(dns.resolveCaa(rootDomain), 4000, []),
+  ]);
+
+  if (corsFinding) findings.push(corsFinding);
+
+  if (!secTxtResult) {
+    findings.push({
+      code: "missing-security-txt",
+      title: "No /.well-known/security.txt contact policy",
+      category: "Governance",
+      severity: "info",
+      evidence: `No valid RFC 9116 security.txt found at ${finalParsed.origin}/.well-known/security.txt.`,
+      remediationSlug: "add-security-txt",
+    });
+  }
+
+  const txtFlat = txtRoot.map((parts) => parts.join(""));
+  const hasSpf = txtFlat.some((r) => r.toLowerCase().includes("v=spf1"));
+  if (!hasSpf) {
+    findings.push({
+      code: "missing-spf",
+      title: "Missing SPF DNS record",
+      category: "DNS & Email Auth",
+      severity: "low",
+      evidence: `No v=spf1 TXT record found on ${rootDomain}.`,
+      remediationSlug: "dns-email-security",
+    });
+  }
+
+  const hasDmarc = dmarcRecords.some((parts) => parts.join("").toLowerCase().includes("v=dmarc1"));
+  if (!hasDmarc) {
+    findings.push({
+      code: "missing-dmarc",
+      title: "Missing DMARC DNS record",
+      category: "DNS & Email Auth",
+      severity: "medium",
+      evidence: `No v=DMARC1 TXT record found at _dmarc.${rootDomain}.`,
+      remediationSlug: "dns-email-security",
+    });
+  }
+
+  checksSummary.dns = { hasSpf, hasDmarc, hasCaa: caaRecords.length > 0, hasSecurityTxt: secTxtResult };
+  if (caaRecords.length === 0) {
+    findings.push({
+      code: "missing-caa",
+      title: "No CAA record restricting SSL/TLS issuance",
+      category: "DNS & Email Auth",
+      severity: "info",
+      evidence: `No CAA DNS record found on ${rootDomain}.`,
+      remediationSlug: "dns-email-security",
+    });
+  }
+
+  const score = calculateSecurityScore(
+    findings.map((f) => ({ severity: f.severity, status: "open" })),
+    []
+  );
+
+  return {
+    finalUrl: mainRes.finalUrl,
+    origin: finalParsed.origin,
+    hostname,
+    responseMs,
+    sslDaysRemaining,
+    findings,
+    score,
+    grade: scoreToGrade(score),
+    checksSummary,
+  };
+}
+
 export async function runExternalScan(assetId: string, workspaceId: string): Promise<{
   scanRunId: string;
   score: number;
@@ -205,265 +637,104 @@ export async function runExternalScan(assetId: string, workspaceId: string): Pro
     )
     .run(scanRunId, asset.id, workspaceId, startedAt);
 
-  const findings: RawFinding[] = [];
-  const checksSummary: Record<string, unknown> = {
-    verifiedDomain: Boolean(asset.verified_at),
-  };
-
   try {
-    const validated = await assertSafePublicUrl(asset.base_url);
-    const targetUrl = validated.url;
-    const hostname = targetUrl.hostname;
-    checksSummary.resolvedIps = validated.resolvedIps;
+    const passive = await runPassiveAudit(asset.base_url);
+    const findings: RawFinding[] = [...passive.findings];
+    const checksSummary: Record<string, unknown> = {
+      ...passive.checksSummary,
+      verifiedDomain: Boolean(asset.verified_at),
+    };
 
-    // 1. Fetch primary URL safely
-    const mainRes = await safeFetch(targetUrl.toString(), { method: "GET" });
-    checksSummary.httpStatus = mainRes.status;
-    checksSummary.finalUrl = mainRes.finalUrl;
-
-    const finalParsed = new URL(mainRes.finalUrl);
-    if (finalParsed.protocol !== "https:") {
-      findings.push({
-        code: "no-https",
-        title: "Website does not enforce HTTPS",
-        category: "Transport Security",
-        severity: "critical",
-        evidence: `Final URL resolved to ${mainRes.finalUrl} without HTTPS.`,
-        remediationSlug: "enable-https-hsts",
-      });
-    }
-
-    // 2. TLS inspection on port 443 using pinned IP to prevent DNS rebinding
-    const tlsPort = finalParsed.port ? Number(finalParsed.port) : 443;
-    const tlsRes = await inspectTls(
-      hostname,
-      finalParsed.protocol === "https:" ? tlsPort : 443,
-      validated.resolvedIps[0]
-    );
-    checksSummary.tls = tlsRes;
-
-    if (!tlsRes.ok) {
-      findings.push({
-        code: "tls-unavailable",
-        title: "TLS/HTTPS connection failed",
-        category: "Transport Security",
-        severity: "critical",
-        evidence: tlsRes.error ?? "Unable to establish TLS connection on port 443.",
-        remediationSlug: "tls-certificate",
-      });
-    } else {
-      if (!tlsRes.authorized) {
-        findings.push({
-          code: "tls-untrusted",
-          title: "Untrusted or invalid TLS certificate",
-          category: "Transport Security",
-          severity: "critical",
-          evidence: `Certificate failed trust validation: ${tlsRes.authorizationError ?? "unknown error"}`,
-          remediationSlug: "tls-certificate",
-        });
-      }
-      if (typeof tlsRes.daysRemaining === "number") {
-        if (tlsRes.daysRemaining <= 0) {
-          findings.push({
-            code: "tls-expired",
-            title: "TLS certificate has expired",
-            category: "Transport Security",
-            severity: "critical",
-            evidence: `Certificate expired (${tlsRes.validTo}).`,
-            remediationSlug: "tls-certificate",
-          });
-        } else if (tlsRes.daysRemaining <= 14) {
-          findings.push({
-            code: "tls-expiring-soon",
-            title: "TLS certificate expires soon",
-            category: "Transport Security",
-            severity: "high",
-            evidence: `Certificate expires in ${tlsRes.daysRemaining} day(s) (${tlsRes.validTo}).`,
-            remediationSlug: "tls-certificate",
-          });
-        }
-      }
-      if (tlsRes.protocol === "TLSv1" || tlsRes.protocol === "TLSv1.1") {
-        findings.push({
-          code: "tls-legacy-protocol",
-          title: `Deprecated TLS protocol negotiated (${tlsRes.protocol})`,
-          category: "Transport Security",
-          severity: "high",
-          evidence: `Server negotiated ${tlsRes.protocol}; require TLS 1.2 or TLS 1.3.`,
-          remediationSlug: "tls-certificate",
-        });
-      }
-    }
-
-    // 3. Security headers check
-    const h = mainRes.headers;
-    if (!h.get("strict-transport-security")) {
-      findings.push({
-        code: "missing-hsts",
-        title: "Missing Strict-Transport-Security (HSTS) header",
-        category: "HTTP Headers",
-        severity: "medium",
-        evidence: "Response did not include Strict-Transport-Security.",
-        remediationSlug: "enable-https-hsts",
-      });
-    }
-    if (!h.get("content-security-policy")) {
-      findings.push({
-        code: "missing-csp",
-        title: "Missing Content-Security-Policy (CSP) header",
-        category: "HTTP Headers",
-        severity: "medium",
-        evidence: "Response did not include Content-Security-Policy.",
-        remediationSlug: "add-csp",
-      });
-    }
-    if (!h.get("x-content-type-options")) {
-      findings.push({
-        code: "missing-xcto",
-        title: "Missing X-Content-Type-Options: nosniff",
-        category: "HTTP Headers",
-        severity: "low",
-        evidence: "Response lacked X-Content-Type-Options header.",
-        remediationSlug: "harden-browser-headers",
-      });
-    }
-    const csp = h.get("content-security-policy") ?? "";
-    if (!h.get("x-frame-options") && !csp.toLowerCase().includes("frame-ancestors")) {
-      findings.push({
-        code: "missing-clickjacking-protection",
-        title: "Missing clickjacking protection (X-Frame-Options / frame-ancestors)",
-        category: "HTTP Headers",
-        severity: "medium",
-        evidence: "Neither X-Frame-Options nor CSP frame-ancestors was set.",
-        remediationSlug: "harden-browser-headers",
-      });
-    }
-    if (!h.get("referrer-policy")) {
-      findings.push({
-        code: "missing-referrer-policy",
-        title: "Missing Referrer-Policy header",
-        category: "HTTP Headers",
-        severity: "low",
-        evidence: "Response lacked Referrer-Policy header.",
-        remediationSlug: "harden-browser-headers",
-      });
-    }
-    const poweredBy = h.get("x-powered-by");
-    const serverHeader = h.get("server");
-    if (poweredBy || (serverHeader && /\d+\.\d+/.test(serverHeader))) {
-      findings.push({
-        code: "server-banner-exposed",
-        title: "Detailed server/framework version header exposed",
-        category: "Information Disclosure",
-        severity: "low",
-        evidence: `Exposed headers: ${[
-          poweredBy ? `X-Powered-By: ${poweredBy}` : "",
-          serverHeader ? `Server: ${serverHeader}` : "",
-        ]
-          .filter(Boolean)
-          .join(", ")}`,
-        remediationSlug: "hide-server-banner",
-      });
-    }
-
-    // 4. CORS Reflection Check
-    try {
-      const corsRes = await safeFetch(mainRes.finalUrl, {
-        method: "GET",
-        headers: { Origin: "https://evil-check.example" },
-        followRedirects: false,
-        timeoutMs: 5000,
-      });
-      const acao = corsRes.headers.get("access-control-allow-origin");
-      const acac = corsRes.headers.get("access-control-allow-credentials");
-      if (acao === "https://evil-check.example" && acac?.toLowerCase() === "true") {
-        findings.push({
-          code: "permissive-cors-credentials",
-          title: "Dangerous CORS origin reflection with credentials enabled",
-          category: "Access Control",
-          severity: "high",
-          evidence: `Origin 'https://evil-check.example' was reflected in Access-Control-Allow-Origin alongside Access-Control-Allow-Credentials: true.`,
-          remediationSlug: "fix-cors",
-        });
-      }
-    } catch {
-      // Non-fatal check
-    }
-
-    // 5. DNS Security Checks (SPF, DMARC, CAA)
-    const rootDomain = getRootDomain(hostname);
-    const txtRoot = await withTimeout(dns.resolveTxt(rootDomain), 4000, [] as string[][]);
-    const txtFlat = txtRoot.map((parts) => parts.join(""));
-    const hasSpf = txtFlat.some((r) => r.toLowerCase().includes("v=spf1"));
-    if (!hasSpf) {
-      findings.push({
-        code: "missing-spf",
-        title: "Missing SPF DNS record",
-        category: "DNS & Email Auth",
-        severity: "low",
-        evidence: `No v=spf1 TXT record found on ${rootDomain}.`,
-        remediationSlug: "dns-email-security",
-      });
-    }
-
-    const dmarcRecords = await withTimeout(
-      dns.resolveTxt(`_dmarc.${rootDomain}`),
-      4000,
-      [] as string[][]
-    );
-    const hasDmarc = dmarcRecords.some((parts) =>
-      parts.join("").toLowerCase().includes("v=dmarc1")
-    );
-    if (!hasDmarc) {
-      findings.push({
-        code: "missing-dmarc",
-        title: "Missing DMARC DNS record",
-        category: "DNS & Email Auth",
-        severity: "medium",
-        evidence: `No v=DMARC1 TXT record found at _dmarc.${rootDomain}.`,
-        remediationSlug: "dns-email-security",
-      });
-    }
-
-    const caaRecords = await withTimeout(dns.resolveCaa(rootDomain), 4000, []);
-    checksSummary.dns = { hasSpf, hasDmarc, hasCaa: caaRecords.length > 0 };
-    if (caaRecords.length === 0) {
-      findings.push({
-        code: "missing-caa",
-        title: "No CAA record restricting SSL/TLS issuance",
-        category: "DNS & Email Auth",
-        severity: "info",
-        evidence: `No CAA DNS record found on ${rootDomain}.`,
-        remediationSlug: "dns-email-security",
-      });
-    }
-
-    // 6. Safe sensitive path probes (only when domain ownership is verified)
+    // Safe sensitive path probes (only when domain ownership is verified)
     if (asset.verified_at) {
-      const origin = finalParsed.origin;
+      const origin = passive.origin;
       const probes: Array<{
         path: string;
         code: string;
         title: string;
+        severity: Severity;
+        remediationSlug: string;
         match: (body: string) => boolean;
       }> = [
         {
           path: "/.env",
           code: "exposed-env",
           title: "Exposed .env environment file",
+          severity: "critical",
+          remediationSlug: "remove-exposed-files",
+          match: (b) => /(DB_PASSWORD|APP_KEY|AWS_SECRET|DATABASE_URL|STRIPE_SECRET)\s*=/.test(b),
+        },
+        {
+          path: "/.env.local",
+          code: "exposed-env-local",
+          title: "Exposed .env.local secrets file",
+          severity: "critical",
+          remediationSlug: "remove-exposed-files",
+          match: (b) => /(DB_PASSWORD|APP_KEY|AWS_SECRET|DATABASE_URL|AUTH_SECRET)\s*=/.test(b),
+        },
+        {
+          path: "/.env.production",
+          code: "exposed-env-prod",
+          title: "Exposed .env.production secrets file",
+          severity: "critical",
+          remediationSlug: "remove-exposed-files",
           match: (b) => /(DB_PASSWORD|APP_KEY|AWS_SECRET|DATABASE_URL|STRIPE_SECRET)\s*=/.test(b),
         },
         {
           path: "/.git/HEAD",
           code: "exposed-git",
           title: "Exposed .git repository metadata",
+          severity: "critical",
+          remediationSlug: "remove-exposed-files",
           match: (b) => /^ref:\s+refs\//m.test(b.trim()),
         },
         {
           path: "/phpinfo.php",
           code: "exposed-phpinfo",
           title: "Exposed phpinfo() debug page",
+          severity: "critical",
+          remediationSlug: "remove-exposed-files",
           match: (b) => b.includes("PHP Version") && b.includes("Configuration"),
+        },
+        {
+          path: "/backup.sql",
+          code: "exposed-backup-sql",
+          title: "Exposed SQL database backup file",
+          severity: "critical",
+          remediationSlug: "remove-exposed-files",
+          match: (b) => /(?:CREATE TABLE|INSERT INTO|PostgreSQL database dump|MySQL dump)/i.test(b),
+        },
+        {
+          path: "/wp-config.php.bak",
+          code: "exposed-wp-config-bak",
+          title: "Exposed WordPress config backup file",
+          severity: "critical",
+          remediationSlug: "remove-exposed-files",
+          match: (b) => /DB_NAME|DB_USER|DB_PASSWORD/.test(b),
+        },
+        {
+          path: "/actuator/env",
+          code: "exposed-actuator-env",
+          title: "Exposed Spring Boot Actuator /env endpoint",
+          severity: "critical",
+          remediationSlug: "restrict-api-docs",
+          match: (b) => b.includes("propertySources") || b.includes("activeProfiles"),
+        },
+        {
+          path: "/swagger.json",
+          code: "exposed-swagger-json",
+          title: "Unauthenticated Swagger / OpenAPI specification exposed",
+          severity: "medium",
+          remediationSlug: "restrict-api-docs",
+          match: (b) => /"(?:swagger|openapi)"\s*:/.test(b),
+        },
+        {
+          path: "/openapi.json",
+          code: "exposed-openapi-json",
+          title: "Unauthenticated OpenAPI JSON schema exposed",
+          severity: "medium",
+          remediationSlug: "restrict-api-docs",
+          match: (b) => /"openapi"\s*:/.test(b),
         },
       ];
 
@@ -472,7 +743,7 @@ export async function runExternalScan(assetId: string, workspaceId: string): Pro
           const probeRes = await safeFetch(`${origin}${probe.path}`, {
             method: "GET",
             followRedirects: false,
-            timeoutMs: 4000,
+            timeoutMs: 3500,
             maxBytes: 32 * 1024,
           });
           if (probeRes.status === 200 && probe.match(probeRes.bodyText)) {
@@ -480,9 +751,9 @@ export async function runExternalScan(assetId: string, workspaceId: string): Pro
               code: probe.code,
               title: probe.title,
               category: "Sensitive Exposure",
-              severity: "critical",
+              severity: probe.severity,
               evidence: `${origin}${probe.path} returned HTTP 200 with sensitive content signature.`,
-              remediationSlug: "remove-exposed-files",
+              remediationSlug: probe.remediationSlug,
             });
           }
         } catch {
@@ -559,8 +830,10 @@ export async function runExternalScan(assetId: string, workspaceId: string): Pro
 
       const score = await recalculateAssetScore(asset.id, tx);
       await tx
-        .prepare("UPDATE assets SET last_scan_at = ?, security_score = ? WHERE id = ?")
-        .run(completedAt, score, asset.id);
+        .prepare(
+          "UPDATE assets SET last_scan_at = ?, security_score = ?, last_latency_ms = ?, ssl_days_remaining = ? WHERE id = ?"
+        )
+        .run(completedAt, score, passive.responseMs, passive.sslDaysRemaining, asset.id);
 
       await tx
         .prepare(

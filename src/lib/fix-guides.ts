@@ -402,6 +402,168 @@ location /api/ { limit_req zone=api_limit burst=20 nodelay; }`,
       },
     },
   },
+
+  "harden-cookies": {
+    slug: "harden-cookies",
+    title: "Harden Session & Auth Cookie Security Flags",
+    summary: "Set HttpOnly, Secure, and SameSite=Lax (or Strict) on all cookies returned by your app.",
+    whyItMatters: "Cookies missing HttpOnly can be stolen via XSS, missing Secure leaks tokens over plain HTTP, and missing SameSite enables CSRF attacks.",
+    verifySteps: [
+      "Inspect Set-Cookie response headers in DevTools Network tab or curl -I.",
+      "Re-run a TraceWard Posture Audit to confirm all cookies pass attribute checks.",
+    ],
+    snippets: {
+      "Next.js": {
+        label: "Next.js Route Handler Cookie Options",
+        code: `response.cookies.set("session", token, {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === "production",
+  sameSite: "lax",
+  path: "/",
+  maxAge: 60 * 60 * 24 * 7,
+});`,
+      },
+      Express: {
+        label: "Express / express-session Cookie Config",
+        code: `res.cookie("session", token, {
+  httpOnly: true,
+  secure: true,
+  sameSite: "lax",
+  path: "/",
+  maxAge: 7 * 24 * 60 * 60 * 1000,
+});`,
+      },
+      Nginx: {
+        label: "Nginx proxy_cookie_flags",
+        code: `proxy_cookie_flags ~ httponly secure samesite=lax;`,
+      },
+      Generic: {
+        label: "Recommended Set-Cookie Header",
+        code: `Set-Cookie: session=...; Path=/; HttpOnly; Secure; SameSite=Lax`,
+      },
+    },
+  },
+
+  "rotate-leaked-secret": {
+    slug: "rotate-leaked-secret",
+    title: "Remove & Rotate Exposed Client-Side Secrets",
+    summary: "Immediately revoke exposed API keys/tokens found in HTML responses and move them strictly to server environment variables.",
+    whyItMatters: "Any secret rendered in public HTML or JS bundles can be scraped automatically within seconds by bots and used to hijack cloud, payment, or AI quotas.",
+    verifySteps: [
+      "Revoke and regenerate the exposed key from your provider dashboard immediately.",
+      "Move the secret to a server-only API route or environment variable (never NEXT_PUBLIC_*).",
+      "Deploy and re-scan with TraceWard to verify the HTML response is clean.",
+    ],
+    snippets: {
+      "Next.js": {
+        label: "Move Secret to Server Route Handler",
+        code: `// Bad: process.env.NEXT_PUBLIC_STRIPE_SECRET inside client HTML/JS
+// Good: Keep secret in .env without NEXT_PUBLIC_ and read only in /api/* routes
+const apiKey = process.env.INTERNAL_SERVICE_SECRET;`,
+      },
+      Express: {
+        label: "Backend Proxy Pattern",
+        code: `app.post("/api/proxy", async (req, res) => {
+  const upstream = await fetch("https://api.service.com/v1/data", {
+    headers: { Authorization: \`Bearer \${process.env.SERVICE_SECRET}\` },
+  });
+  res.status(upstream.status).send(await upstream.text());
+});`,
+      },
+      Generic: {
+        label: "Secret Incident Checklist",
+        code: `1. Revoke the leaked token immediately (do not just delete it from code).
+2. Remove from HTML/client bundles and scrub git history if committed.
+3. Re-scan to verify the secret signature no longer appears.`,
+      },
+    },
+  },
+
+  "fix-mixed-content": {
+    slug: "fix-mixed-content",
+    title: "Eliminate Mixed Content & Add Subresource Integrity",
+    summary: "Serve all scripts/frames over HTTPS and add cryptographic integrity hashes to third-party CDN scripts.",
+    whyItMatters: "Plain http:// scripts on HTTPS pages allow MitM tampering, and unverified CDN scripts without SRI expose users if a CDN is compromised.",
+    verifySteps: [
+      "Replace http:// script/iframe URLs with https://.",
+      "Add integrity=\"sha384-...\" and crossOrigin=\"anonymous\" to external CDN <script> tags.",
+    ],
+    snippets: {
+      "Next.js": {
+        label: "HTTPS + SRI Script Example",
+        code: `<script
+  src="https://cdn.example.com/lib.min.js"
+  integrity="sha384-REPLACE_WITH_SHA384_HASH"
+  crossOrigin="anonymous"
+/>`,
+      },
+      Generic: {
+        label: "Upgrade Insecure Requests via CSP",
+        code: `Content-Security-Policy: upgrade-insecure-requests;`,
+      },
+    },
+  },
+
+  "add-security-txt": {
+    slug: "add-security-txt",
+    title: "Publish /.well-known/security.txt (RFC 9116)",
+    summary: "Provide a standard security contact file so ethical researchers can responsibly report vulnerabilities.",
+    whyItMatters: "Without security.txt, researchers who find a bug in your site often have no fast contact path to warn you before exploitation.",
+    verifySteps: [
+      "Visit https://yourdomain.com/.well-known/security.txt and verify HTTP 200.",
+    ],
+    snippets: {
+      "Next.js": {
+        label: "public/.well-known/security.txt",
+        code: `Contact: mailto:security@yourdomain.com
+Expires: 2027-12-31T23:59:59.000Z
+Preferred-Languages: en
+Canonical: https://yourdomain.com/.well-known/security.txt`,
+      },
+      Nginx: {
+        label: "Nginx /.well-known/security.txt",
+        code: `location = /.well-known/security.txt {
+  default_type text/plain;
+  return 200 "Contact: mailto:security@yourdomain.com\\nExpires: 2027-12-31T23:59:59Z\\n";
+}`,
+      },
+      Generic: {
+        label: "RFC 9116 Template",
+        code: `Contact: mailto:security@yourdomain.com
+Expires: 2027-12-31T23:59:59.000Z
+Preferred-Languages: en`,
+      },
+    },
+  },
+
+  "restrict-api-docs": {
+    slug: "restrict-api-docs",
+    title: "Restrict Public API Schemas & Debug Endpoints",
+    summary: "Disable or authenticate OpenAPI/Swagger, Actuator, and backup files in production.",
+    whyItMatters: "Unauthenticated OpenAPI specs, Spring Actuator dumps, and backup SQL files hand attackers an exact blueprint of every internal endpoint and credential.",
+    verifySteps: [
+      "Confirm /swagger.json, /openapi.json, /actuator/env, and backup paths return 404 or 401/403.",
+    ],
+    snippets: {
+      Nginx: {
+        label: "Block Internal Specs & Backups",
+        code: `location ~* ^/(swagger\\.json|openapi\\.json|actuator|backup\\.sql|\\.DS_Store) {
+  return 404;
+}`,
+      },
+      Express: {
+        label: "Gate Swagger Behind Non-Prod Check",
+        code: `if (process.env.NODE_ENV !== "production") {
+  app.use("/swagger.json", swaggerSpecHandler);
+}`,
+      },
+      Generic: {
+        label: "Production Lockdown Checklist",
+        code: `1. Disable Swagger/OpenAPI JSON on public production origins or require auth.
+2. Delete backup SQL/config files from web roots immediately.`,
+      },
+    },
+  },
 };
 
 export function getFixGuide(slug: string, preferredStack = "Generic"): {

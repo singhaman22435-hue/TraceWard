@@ -213,6 +213,10 @@ const SCHEMA_STATEMENTS: string[] = [
     scan_interval_hours INTEGER NOT NULL DEFAULT 0,
     brute_force_threshold INTEGER NOT NULL DEFAULT 5,
     webhook_secret TEXT,
+    last_latency_ms INTEGER,
+    ssl_days_remaining INTEGER,
+    badge_enabled INTEGER NOT NULL DEFAULT 0,
+    public_report_token TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
   )`,
@@ -356,6 +360,10 @@ const COLUMN_MIGRATIONS: Array<[table: string, column: string, definition: strin
   ["assets", "scan_interval_hours", "INTEGER NOT NULL DEFAULT 0"],
   ["assets", "brute_force_threshold", "INTEGER NOT NULL DEFAULT 5"],
   ["assets", "webhook_secret", "TEXT"],
+  ["assets", "last_latency_ms", "INTEGER"],
+  ["assets", "ssl_days_remaining", "INTEGER"],
+  ["assets", "badge_enabled", "INTEGER NOT NULL DEFAULT 0"],
+  ["assets", "public_report_token", "TEXT"],
 ];
 
 async function initSchema(client: DbClient): Promise<void> {
@@ -384,6 +392,10 @@ async function initSchema(client: DbClient): Promise<void> {
       }
     }
   }
+
+  await client.exec(
+    "CREATE INDEX IF NOT EXISTS idx_assets_report_token ON assets(public_report_token)"
+  );
 
   const adminCountRow = await client
     .prepare("SELECT COUNT(*) AS cnt FROM users WHERE is_platform_admin = 1")

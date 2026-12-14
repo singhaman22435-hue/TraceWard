@@ -49,6 +49,10 @@ interface AssetSummary {
   last_scan_at: string | null;
   webhook_url: string | null;
   webhook_secret?: string | null;
+  last_latency_ms?: number | null;
+  ssl_days_remaining?: number | null;
+  badge_enabled?: number;
+  public_report_token?: string | null;
   scan_interval_hours?: number;
   brute_force_threshold?: number;
   open_findings: number;
@@ -348,7 +352,7 @@ export function SentinelDashboard({
   const [verifying, setVerifying] = useState(false);
   const [simulating, setSimulating] = useState<string | null>(null);
   const [simulatorOpen, setSimulatorOpen] = useState(false);
-  const [snippetTab, setSnippetTab] = useState<"node" | "curl">("node");
+  const [snippetTab, setSnippetTab] = useState<"nextjs" | "express" | "curl">("nextjs");
 
   // Filters & Incident Notes
   const [findingSearch, setFindingSearch] = useState("");
@@ -364,7 +368,10 @@ export function SentinelDashboard({
   const [editWebhook, setEditWebhook] = useState("");
   const [editScanInterval, setEditScanInterval] = useState<number>(0);
   const [editBfThreshold, setEditBfThreshold] = useState<number>(5);
+  const [editBadgeEnabled, setEditBadgeEnabled] = useState(false);
+  const [editShareReport, setEditShareReport] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [testingWebhook, setTestingWebhook] = useState(false);
 
   // Account Security state
   const [sessions, setSessions] = useState<SessionRow[]>([]);
@@ -417,6 +424,8 @@ export function SentinelDashboard({
     setEditWebhook(asset.webhook_url ?? "");
     setEditScanInterval(asset.scan_interval_hours ?? 0);
     setEditBfThreshold(asset.brute_force_threshold ?? 5);
+    setEditBadgeEnabled(Boolean(asset.badge_enabled));
+    setEditShareReport(Boolean(asset.public_report_token));
   }, []);
 
   const loadAssets = useCallback(async () => {
@@ -897,6 +906,8 @@ export function SentinelDashboard({
           webhookUrl: editWebhook.trim() || null,
           scanIntervalHours: editScanInterval,
           bruteForceThreshold: editBfThreshold,
+          badgeEnabled: editBadgeEnabled,
+          shareReport: editShareReport,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -904,10 +915,30 @@ export function SentinelDashboard({
         setBanner({ kind: "err", text: data.error || "Failed to update settings." });
         return;
       }
-      setBanner({ kind: "ok", text: "Asset settings & detection thresholds saved." });
+      setBanner({ kind: "ok", text: "Asset settings, webhooks & sharing preferences saved." });
       await refreshWorkspace(selectedAssetId);
     } finally {
       setSavingSettings(false);
+    }
+  }
+
+  async function handleTestWebhook() {
+    if (!selectedAssetId) return;
+    setTestingWebhook(true);
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/assets/${selectedAssetId}/test-webhook`, {
+        method: "POST",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setBanner({ kind: "err", text: data.error || "Test webhook delivery failed." });
+        return;
+      }
+      setBanner({ kind: "ok", text: "Test webhook delivered and recorded in Alert Outbox." });
+      await loadOutbox();
+    } finally {
+      setTestingWebhook(false);
     }
   }
 
@@ -1267,8 +1298,8 @@ export function SentinelDashboard({
 
   const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
 
-  const nodeSdkSnippet = `// Fail-open TraceWard middleware (Express / Node / Next.js)
-// Never blocks or crashes your app if TraceWard is unreachable.
+  const nextjsMiddlewareSnippet = `// TraceWard fail-open helper & Next.js Route Handler wrapper
+// Add TRACEWARD_API_KEY in .env (never expose in NEXT_PUBLIC_*)
 export async function reportSecurityEvent(event) {
   try {
     await fetch("${origin}/api/v1/ingest", {
@@ -1281,14 +1312,43 @@ export async function reportSecurityEvent(event) {
       signal: AbortSignal.timeout(1500),
     });
   } catch {
-    // Fail-open: never impact user requests
+    // Fail-open: never block your users
   }
 }`;
+
+  const expressMiddlewareSnippet = `// Express fail-open middleware (catches SQLi/XSS probes & 5xx spikes automatically)
+app.use((req, res, next) => {
+  res.on("finish", () => {
+    const query = JSON.stringify(req.query || {});
+    const isProbe = /(\bunion\b|\bselect\b|<script|\.\.\/)/i.test(req.originalUrl + query);
+    if (!isProbe && res.statusCode < 500 && res.statusCode !== 401) return;
+    fetch("${origin}/api/v1/ingest", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": process.env.TRACEWARD_API_KEY },
+      body: JSON.stringify({
+        eventType: isProbe ? "http.suspicious_request" : res.statusCode === 401 ? "auth.login_failed" : "error.spike",
+        sourceIp: req.ip,
+        path: req.path,
+        method: req.method,
+        statusCode: res.statusCode,
+      }),
+      signal: AbortSignal.timeout(1500),
+    }).catch(() => {});
+  });
+  next();
+});`;
 
   const curlSnippet = `curl -X POST "${origin}/api/v1/ingest" \\
   -H "Content-Type: application/json" \\
   -H "x-api-key: YOUR_SG_LIVE_KEY" \\
   -d '{"eventType":"auth.login_failed","sourceIp":"198.51.100.10","path":"/login","method":"POST","statusCode":401,"actor":"user@example.com"}'`;
+
+  const activeSnippet =
+    snippetTab === "nextjs"
+      ? nextjsMiddlewareSnippet
+      : snippetTab === "express"
+        ? expressMiddlewareSnippet
+        : curlSnippet;
 
   const assetListSummary = assets.find((a) => a.id === selectedAssetId);
   const openFindingsCount =
@@ -2211,10 +2271,26 @@ export async function reportSecurityEvent(event) {
                         <div className="text-xs font-mono text-slate-300 truncate">
                           {currentAsset.base_url}
                         </div>
-                        <div className="text-[11px] text-slate-400 tabular">
-                          Last scan: {formatTime(currentAsset.last_scan_at)}
+                        <div className="text-[11px] text-slate-400 tabular flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span>Last scan: {formatTime(currentAsset.last_scan_at)}</span>
+                          {typeof currentAsset.ssl_days_remaining === "number" && (
+                            <span
+                              className={
+                                currentAsset.ssl_days_remaining <= 14
+                                  ? "text-rose-300 font-medium"
+                                  : "text-emerald-300"
+                              }
+                            >
+                              · TLS {currentAsset.ssl_days_remaining}d left
+                            </span>
+                          )}
+                          {typeof currentAsset.last_latency_ms === "number" && (
+                            <span className="text-sky-300">
+                              · {currentAsset.last_latency_ms}ms
+                            </span>
+                          )}
                           {currentAsset.scan_interval_hours
-                            ? ` · Auto-scan every ${currentAsset.scan_interval_hours}h`
+                            ? `· Auto-scan every ${currentAsset.scan_interval_hours}h`
                             : ""}
                         </div>
                       </div>
@@ -2966,17 +3042,28 @@ export async function reportSecurityEvent(event) {
                   {/* SDK & cURL Tabs */}
                   <section className="rounded-xl border border-slate-400/15 bg-[#0d1322] overflow-hidden">
                     <div className="px-4 py-2.5 border-b border-slate-400/15 bg-[#11192c] flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1 flex-wrap">
                         <button
                           type="button"
-                          onClick={() => setSnippetTab("node")}
+                          onClick={() => setSnippetTab("nextjs")}
                           className={`px-2.5 py-1 rounded text-xs cursor-pointer ${
-                            snippetTab === "node"
+                            snippetTab === "nextjs"
                               ? "bg-blue-600 text-white font-medium"
                               : "text-slate-300 hover:text-white"
                           }`}
                         >
-                          Fail-Open Node / Next.js SDK
+                          Next.js Helper
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSnippetTab("express")}
+                          className={`px-2.5 py-1 rounded text-xs cursor-pointer ${
+                            snippetTab === "express"
+                              ? "bg-blue-600 text-white font-medium"
+                              : "text-slate-300 hover:text-white"
+                          }`}
+                        >
+                          Express Middleware
                         </button>
                         <button
                           type="button"
@@ -2987,17 +3074,12 @@ export async function reportSecurityEvent(event) {
                               : "text-slate-300 hover:text-white"
                           }`}
                         >
-                          Webhook / cURL
+                          cURL
                         </button>
                       </div>
                       <button
                         type="button"
-                        onClick={() =>
-                          copyText(
-                            snippetTab === "node" ? nodeSdkSnippet : curlSnippet,
-                            `snippet-${snippetTab}`
-                          )
-                        }
+                        onClick={() => copyText(activeSnippet, `snippet-${snippetTab}`)}
                         className="text-xs text-sky-300 hover:text-white inline-flex items-center gap-1 cursor-pointer"
                       >
                         <Copy className="w-3 h-3" />
@@ -3005,7 +3087,7 @@ export async function reportSecurityEvent(event) {
                       </button>
                     </div>
                     <pre className="p-4 text-xs text-slate-200 bg-[#070b14] font-mono whitespace-pre-wrap break-all">
-                      {snippetTab === "node" ? nodeSdkSnippet : curlSnippet}
+                      {activeSnippet}
                     </pre>
                   </section>
 
@@ -3109,17 +3191,106 @@ export async function reportSecurityEvent(event) {
                         htmlFor="edit-asset-webhook"
                         className="block text-xs font-medium text-slate-300 mb-1"
                       >
-                        Alert Webhook URL (optional)
+                        Alert Webhook URL (Discord, Slack, or Signed Custom Endpoint)
                       </label>
-                      <input
-                        id="edit-asset-webhook"
-                        name="editAssetWebhook"
-                        type="url"
-                        value={editWebhook}
-                        onChange={(e) => setEditWebhook(e.target.value)}
-                        placeholder="https://hooks.example.com/..."
-                        className="w-full rounded-md border border-slate-400/20 bg-[#070b14] px-3 py-1.5 text-xs text-white"
-                      />
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          id="edit-asset-webhook"
+                          name="editAssetWebhook"
+                          type="url"
+                          value={editWebhook}
+                          onChange={(e) => setEditWebhook(e.target.value)}
+                          placeholder="https://discord.com/api/webhooks/... or https://hooks.slack.com/..."
+                          className="flex-1 rounded-md border border-slate-400/20 bg-[#070b14] px-3 py-1.5 text-xs text-white"
+                        />
+                        {currentAsset.webhook_url && (
+                          <button
+                            type="button"
+                            disabled={testingWebhook}
+                            onClick={handleTestWebhook}
+                            className="px-3 py-1.5 rounded-md border border-sky-400/35 bg-sky-500/10 hover:bg-sky-500/20 text-xs font-medium text-sky-200 shrink-0 cursor-pointer"
+                          >
+                            {testingWebhook ? "Sending..." : "Test Webhook"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Public README Badge & Shareable Scorecard */}
+                    <div className="rounded-lg border border-slate-400/15 bg-[#070b14] p-3.5 space-y-3">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                        Public Security Badge &amp; Client Scorecard
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                        <label
+                          htmlFor="edit-badge-enabled"
+                          className="flex items-center gap-2 text-slate-200 cursor-pointer"
+                        >
+                          <input
+                            id="edit-badge-enabled"
+                            name="editBadgeEnabled"
+                            type="checkbox"
+                            checked={editBadgeEnabled}
+                            onChange={(e) => setEditBadgeEnabled(e.target.checked)}
+                          />
+                          Enable embeddable README SVG badge
+                        </label>
+                        <label
+                          htmlFor="edit-share-report"
+                          className="flex items-center gap-2 text-slate-200 cursor-pointer"
+                        >
+                          <input
+                            id="edit-share-report"
+                            name="editShareReport"
+                            type="checkbox"
+                            checked={editShareReport}
+                            onChange={(e) => setEditShareReport(e.target.checked)}
+                          />
+                          Enable read-only Client Scorecard URL
+                        </label>
+                      </div>
+
+                      {Boolean(currentAsset.badge_enabled) && (
+                        <div className="pt-2 border-t border-slate-400/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <code className="text-[11px] font-mono text-emerald-300 truncate">
+                            {`![TraceWard](${origin}/api/badge/${currentAsset.id})`}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyText(
+                                `![TraceWard](${origin}/api/badge/${currentAsset.id})`,
+                                "badge-md"
+                              )
+                            }
+                            className="px-2.5 py-1 rounded border border-slate-400/20 hover:bg-white/[0.06] text-xs text-slate-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                          >
+                            <Copy className="w-3 h-3" />
+                            {copiedId === "badge-md" ? "Copied" : "Copy Markdown"}
+                          </button>
+                        </div>
+                      )}
+
+                      {currentAsset.public_report_token && (
+                        <div className="pt-2 border-t border-slate-400/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <code className="text-[11px] font-mono text-sky-300 truncate">
+                            {`${origin}/report/${currentAsset.public_report_token}`}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyText(
+                                `${origin}/report/${currentAsset.public_report_token}`,
+                                "report-url"
+                              )
+                            }
+                            className="px-2.5 py-1 rounded border border-slate-400/20 hover:bg-white/[0.06] text-xs text-slate-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                          >
+                            <Copy className="w-3 h-3" />
+                            {copiedId === "report-url" ? "Copied" : "Copy Scorecard"}
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     {currentAsset.webhook_secret && (

@@ -9,7 +9,8 @@ const LLMS_TXT = `# TraceWard — Security Posture & Live Threat Console
 > TraceWard is a self-hostable, zero-external-API security posture scanner and live runtime threat detection console for websites and backend APIs.
 
 ## Canonical URL
-- Web App: ${siteUrl}
+- Web App & Free Quick Scanner: ${siteUrl}
+- Security Headers & CSP Builder Tool: ${siteUrl}/tools/headers
 - Source Repository: https://github.com/singhaman22435-hue/TraceWard
 
 ## What TraceWard Solves
@@ -17,11 +18,11 @@ TraceWard helps web developers, indie founders, and small security teams verify 
 
 ## Core Capabilities
 1. **External Security Posture Audit (SSRF-Guarded)**
-   - Inspects TLS certificate validity, expiration, and protocol version.
-   - Audits security headers: HSTS, Content-Security-Policy (CSP), X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy.
-   - Checks permissive CORS policies and DNS email security records (SPF and DMARC).
-   - Runs sensitive exposure probes (.env, .git) only after DNS TXT or \`.well-known/traceward-verify.txt\` domain ownership verification.
-   - Prevents SSRF and DNS-rebinding TOCTOU attacks by blocking private/reserved IPv4/IPv6 ranges and pinning connections to validated public IPs.
+   - Inspects TLS certificate validity, expiration countdown, and protocol version.
+   - Audits security headers: HSTS, Content-Security-Policy (CSP), X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, and COOP.
+   - Checks Set-Cookie security flags (HttpOnly, Secure, SameSite), HTML leaked secrets, mixed content, external script SRI, permissive CORS, security.txt, and DNS records (SPF, DMARC, CAA).
+   - Runs verified exposure probes (.env, .git, backup.sql, actuator, swagger.json) after domain verification.
+   - Free no-login Quick Scanner on ${siteUrl} (3 scans/hour) + Free Security Headers & CSP Builder at ${siteUrl}/tools/headers.
 
 2. **Live Runtime Threat Detection (\`/api/v1/ingest\`)**
    - Fail-open API key ingestion (\`x-api-key: sg_live_...\`) designed to never block application traffic.
