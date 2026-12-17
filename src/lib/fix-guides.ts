@@ -564,6 +564,155 @@ Preferred-Languages: en`,
       },
     },
   },
+
+  "prevent-price-tampering": {
+    slug: "prevent-price-tampering",
+    title: "Prevent Client-Side Price & Quantity Tampering",
+    summary: "Never accept product prices, totals, discounts, or balances from the browser — always look up prices from your database on the server.",
+    whyItMatters: "Any user can open browser DevTools or intercept POST requests to change $99.00 into $0.01 or quantity -5. Only server-side catalog lookup stops checkout manipulation.",
+    verifySteps: [
+      "Remove hidden price/total/role inputs from public forms; send only SKU/productId and positive integer quantity.",
+      "Recompute subtotal, tax, and discount strictly on the server and report anomalies to TraceWard.",
+    ],
+    snippets: {
+      "Next.js": {
+        label: "Server-Authoritative Checkout Helper",
+        code: `// Only accept productId & integer quantity >= 1 from req.body
+export async function handleCheckout(items: Array<{ id: string; qty: number }>, userIp: string) {
+  for (const item of items) {
+    if (!Number.isInteger(item.qty) || item.qty < 1 || item.qty > 50) {
+      await reportSecurityEvent({ eventType: "security.price_tampering", sourceIp: userIp, path: "/api/checkout", metadata: { qty: item.qty } });
+      throw new Error("Invalid quantity");
+    }
+  }
+  // Look up real prices in DB — NEVER read price/total from req.body!
+  const dbPrices = await getCatalogPricesFromDb(items.map((i) => i.id));
+  return computeServerTotal(dbPrices, items);
+}`,
+      },
+      Express: {
+        label: "Express Price Tampering Guard",
+        code: `app.post("/api/checkout", async (req, res) => {
+  const { productId, qty, clientPrice } = req.body;
+  const serverProduct = await db.findProduct(productId);
+  if (!serverProduct || !Number.isInteger(qty) || qty < 1) return res.status(400).end();
+  if (typeof clientPrice === "number" && clientPrice !== serverProduct.price) {
+    reportSecurityEvent({ eventType: "security.price_tampering", sourceIp: req.ip, path: req.path, metadata: { clientAmount: clientPrice, serverAmount: serverProduct.price } });
+    return res.status(403).json({ error: "Price mismatch rejected" });
+  }
+  // Charge serverProduct.price * qty
+});`,
+      },
+      Generic: {
+        label: "Checkout Tampering Rules",
+        code: `1. Only accept item ID + positive integer quantity from the client.
+2. Fetch price, currency, and discount eligibility from your database or Stripe Price ID.
+3. Reject negative quantities and log mismatches to TraceWard.`,
+      },
+    },
+  },
+
+  "prevent-idor-access": {
+    slug: "prevent-idor-access",
+    title: "Enforce Object Ownership (Stop IDOR & Privilege Escalation)",
+    summary: "Scope every database read/update by the authenticated session user's ID and explicitly allowlist writable fields.",
+    whyItMatters: "If /api/orders/104 only checks that a user is logged in without checking order.userId === session.userId, attackers can loop IDs and read or modify other users' accounts.",
+    verifySteps: [
+      "Audit every route taking :id (orders, accounts, invoices, users) and verify WHERE id = ? AND user_id = session.userId.",
+      "Allowlist req.body fields so attackers cannot inject role: 'admin', isAdmin: true, or balance.",
+    ],
+    snippets: {
+      "Next.js": {
+        label: "Next.js Ownership & Mass-Assignment Guard",
+        code: `// Enforce ownership on every record lookup
+const record = await db.order.findFirst({ where: { id: orderId, userId: session.user.id } });
+if (!record) {
+  await reportSecurityEvent({ eventType: "security.idor_attempt", sourceIp: ip, actor: session.user.email, path: request.url, statusCode: 403 });
+  return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+}`,
+      },
+      Express: {
+        label: "Express IDOR + Role Injection Guard",
+        code: `const FORBIDDEN_FIELDS = ["role", "isAdmin", "is_platform_admin", "balance", "credits"];
+app.use((req, res, next) => {
+  if (req.body && FORBIDDEN_FIELDS.some((k) => k in req.body)) {
+    reportSecurityEvent({ eventType: "security.mass_assignment", sourceIp: req.ip, path: req.path, statusCode: 403 });
+    return res.status(403).json({ error: "Protected field rejected" });
+  }
+  next();
+});`,
+      },
+      Generic: {
+        label: "Authorization Checklist",
+        code: `1. Never trust userId/ownerId/role from request body or hidden inputs.
+2. Always filter SQL/ORM queries by session.userId on the server.
+3. Use unpredictable UUIDs instead of sequential integers where feasible.`,
+      },
+    },
+  },
+
+  "fix-form-csrf-cache": {
+    slug: "fix-form-csrf-cache",
+    title: "Protect Forms With HTTPS Actions, CSRF Tokens & No-Store Cache",
+    summary: "Ensure forms post over HTTPS with anti-CSRF protection and mark sensitive auth/checkout pages Cache-Control: no-store.",
+    whyItMatters: "Without Cache-Control: no-store on login/account/checkout routes, shared browsers or proxies can cache sensitive views, while GET/HTTP forms expose passwords or tokens in transit and history logs.",
+    verifySteps: [
+      "Verify /login, /account, /checkout, and /admin return Cache-Control: no-store, private.",
+      "Ensure forms use method='POST' over HTTPS with SameSite cookies or CSRF tokens.",
+    ],
+    snippets: {
+      "Next.js": {
+        label: "Middleware Cache-Control for Sensitive Pages",
+        code: `if (/^\\/(login|checkout|account|admin)/.test(request.nextUrl.pathname)) {
+  response.headers.set("Cache-Control", "no-store, no-cache, must-revalidate, private");
+}`,
+      },
+      Express: {
+        label: "Express No-Store + CSRF Middleware",
+        code: `app.use(["/login", "/checkout", "/account", "/admin"], (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store, private");
+  next();
+});`,
+      },
+      Nginx: {
+        label: "Nginx Sensitive Route Cache Policy",
+        code: `location ~* ^/(login|checkout|account|admin) {
+  add_header Cache-Control "no-store, no-cache, must-revalidate, private" always;
+}`,
+      },
+      Generic: {
+        label: "HTTP Cache Header",
+        code: `Cache-Control: no-store, private`,
+      },
+    },
+  },
+
+  "secure-admin-routes": {
+    slug: "secure-admin-routes",
+    title: "Lock Down Unauthenticated Admin & Data Endpoints",
+    summary: "Require server-side session authentication and admin role checks on /admin, /api/users, /api/orders, and internal endpoints.",
+    whyItMatters: "Client-side UI redirects do not protect API routes or SSR admin pages — anonymous requests must receive HTTP 401/403 before any data or admin markup is returned.",
+    verifySteps: [
+      "Test curl https://yourdomain.com/api/users without cookies and confirm HTTP 401 or 403.",
+    ],
+    snippets: {
+      "Next.js": {
+        label: "Enforce Auth Inside Route Handler",
+        code: `const user = await requireAuthUser();
+if (!user.isAdmin) {
+  return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+}`,
+      },
+      Express: {
+        label: "Require Auth Middleware Before Admin/User Routes",
+        code: `app.use(["/admin", "/api/users", "/api/orders"], requireAuthenticatedUser, requireAdminRole);`,
+      },
+      Generic: {
+        label: "Server Auth Rule",
+        code: `Always validate authentication and RBAC on the server inside every handler — never rely solely on hiding buttons in frontend JS.`,
+      },
+    },
+  },
 };
 
 export function getFixGuide(slug: string, preferredStack = "Generic"): {

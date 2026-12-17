@@ -53,6 +53,9 @@ interface AssetSummary {
   ssl_days_remaining?: number | null;
   badge_enabled?: number;
   public_report_token?: string | null;
+  verification_method?: string | null;
+  sdk_connected_at?: string | null;
+  pages_crawled_count?: number;
   scan_interval_hours?: number;
   brute_force_threshold?: number;
   open_findings: number;
@@ -955,7 +958,7 @@ export function SentinelDashboard({
       }
       setBanner({
         kind: "ok",
-        text: `Scan complete — Score ${data.score}/100 (${pluralize(data.findingsCount, "active posture issue")}).`,
+        text: `Multi-page audit complete — Score ${data.score}/100 across ${pluralize(Number(data.checksSummary?.pagesAudited ?? 1), "page")} (${pluralize(data.findingsCount, "active posture issue")}).`,
       });
       await refreshWorkspace(selectedAssetId);
     } finally {
@@ -974,7 +977,10 @@ export function SentinelDashboard({
         setBanner({ kind: "err", text: data.error || "Domain verification failed." });
         return;
       }
-      setBanner({ kind: "ok", text: `Domain verified via ${data.method}. Deep exposure probes enabled.` });
+      setBanner({
+        kind: "ok",
+        text: `Owner verified via ${data.method}. Full multi-page audit & exposure probes unlocked.`,
+      });
       await refreshWorkspace(selectedAssetId);
     } finally {
       setVerifying(false);
@@ -1297,40 +1303,68 @@ export function SentinelDashboard({
   }
 
   const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+  const verifyTokenHint =
+    assets.find((a) => a.id === selectedAssetId)?.verify_token ?? "YOUR_VERIFY_TOKEN";
 
-  const nextjsMiddlewareSnippet = `// TraceWard fail-open helper & Next.js Route Handler wrapper
-// Add TRACEWARD_API_KEY in .env (never expose in NEXT_PUBLIC_*)
+  const nextjsMiddlewareSnippet = `// TraceWard Fail-Open SDK + Price Tampering & IDOR Guard (Next.js)
+// 1) Keep TRACEWARD_API_KEY in .env (server-only)
+// 2) Add header "X-TraceWard-Verify: ${verifyTokenHint}" OR meta tag to auto-verify domain ownership
 export async function reportSecurityEvent(event) {
   try {
     await fetch("${origin}/api/v1/ingest", {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": process.env.TRACEWARD_API_KEY,
-      },
+      headers: { "content-type": "application/json", "x-api-key": process.env.TRACEWARD_API_KEY },
       body: JSON.stringify(event),
       signal: AbortSignal.timeout(1500),
     });
-  } catch {
-    // Fail-open: never block your users
+  } catch { /* Fail-open: never block users */ }
+}
+
+// Guard against browser price/quantity tampering in /api/checkout
+export async function verifyCheckoutAmount(clientAmount, serverAmount, actor, sourceIp) {
+  if (typeof clientAmount === "number" && Math.abs(clientAmount - serverAmount) > 0.001) {
+    await reportSecurityEvent({
+      eventType: "security.price_tampering",
+      sourceIp, actor, path: "/api/checkout", method: "POST", statusCode: 403,
+      metadata: { clientAmount, serverAmount },
+    });
+    throw new Error("Checkout price mismatch rejected");
+  }
+}
+
+// Guard against cross-account IDOR access
+export async function guardOwnership(recordOwnerId, sessionUserId, path, sourceIp) {
+  if (recordOwnerId !== sessionUserId) {
+    await reportSecurityEvent({
+      eventType: "security.idor_attempt",
+      sourceIp, actor: sessionUserId, path, method: "GET", statusCode: 403,
+    });
+    throw new Error("Forbidden resource access");
   }
 }`;
 
-  const expressMiddlewareSnippet = `// Express fail-open middleware (catches SQLi/XSS probes & 5xx spikes automatically)
+  const expressMiddlewareSnippet = `// Express Middleware: Auto-Verify + Catch SQLi/XSS, 5xx Spikes, IDOR & Role Tampering
+const FORBIDDEN_FIELDS = ["role", "isAdmin", "is_platform_admin", "balance", "credits", "price"];
 app.use((req, res, next) => {
+  res.setHeader("X-TraceWard-Verify", "${verifyTokenHint}");
+  if (req.body && FORBIDDEN_FIELDS.some((k) => k in req.body)) {
+    fetch("${origin}/api/v1/ingest", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": process.env.TRACEWARD_API_KEY },
+      body: JSON.stringify({ eventType: "security.mass_assignment", sourceIp: req.ip, path: req.path, method: req.method, statusCode: 403 }),
+      signal: AbortSignal.timeout(1500),
+    }).catch(() => {});
+    return res.status(403).json({ error: "Protected fields cannot be set from browser" });
+  }
   res.on("finish", () => {
-    const query = JSON.stringify(req.query || {});
-    const isProbe = /(\bunion\b|\bselect\b|<script|\.\.\/)/i.test(req.originalUrl + query);
-    if (!isProbe && res.statusCode < 500 && res.statusCode !== 401) return;
+    const isProbe = /(\\bunion\\b|\\bselect\\b|<script|\\.\\.\\/)/i.test(req.originalUrl + JSON.stringify(req.query || {}));
+    if (!isProbe && res.statusCode < 500 && res.statusCode !== 401 && res.statusCode !== 403 && res.statusCode !== 404) return;
     fetch("${origin}/api/v1/ingest", {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": process.env.TRACEWARD_API_KEY },
       body: JSON.stringify({
-        eventType: isProbe ? "http.suspicious_request" : res.statusCode === 401 ? "auth.login_failed" : "error.spike",
-        sourceIp: req.ip,
-        path: req.path,
-        method: req.method,
-        statusCode: res.statusCode,
+        eventType: isProbe ? "http.suspicious_request" : res.statusCode === 401 ? "auth.login_failed" : "http.request",
+        sourceIp: req.ip, path: req.path, method: req.method, statusCode: res.statusCode,
       }),
       signal: AbortSignal.timeout(1500),
     }).catch(() => {});
@@ -2262,10 +2296,18 @@ app.use((req, res, next) => {
                           </span>
                           {currentAsset.verified_at ? (
                             <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">
-                              <CheckCircle2 className="w-3 h-3" /> Verified
+                              <CheckCircle2 className="w-3 h-3" /> Owner Verified
+                              {currentAsset.verification_method === "api_key" ? " (API Key)" : ""}
                             </span>
                           ) : (
-                            <span className="text-[11px] text-slate-400">Unverified domain</span>
+                            <span className="inline-flex items-center gap-1 text-[11px] text-amber-300">
+                              <Lock className="w-3 h-3" /> Privacy Locked (Verify Ownership)
+                            </span>
+                          )}
+                          {currentAsset.sdk_connected_at && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                              SDK Active
+                            </span>
                           )}
                         </div>
                         <div className="text-xs font-mono text-slate-300 truncate">
@@ -2273,6 +2315,11 @@ app.use((req, res, next) => {
                         </div>
                         <div className="text-[11px] text-slate-400 tabular flex flex-wrap items-center gap-x-2 gap-y-1">
                           <span>Last scan: {formatTime(currentAsset.last_scan_at)}</span>
+                          {(currentAsset.pages_crawled_count ?? 0) > 0 && (
+                            <span className="text-cyan-300">
+                              · {pluralize(currentAsset.pages_crawled_count ?? 0, "page")} audited
+                            </span>
+                          )}
                           {typeof currentAsset.ssl_days_remaining === "number" && (
                             <span
                               className={
@@ -2317,23 +2364,21 @@ app.use((req, res, next) => {
                     </div>
                   </div>
 
-                  {/* Verification Prompt if unverified */}
+                  {/* Owner-Only Privacy Lock Prompt if unverified */}
                   {!currentAsset.verified_at && (
-                    <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="space-y-1 text-xs">
-                        <div className="font-semibold text-amber-200">
-                          Verify ownership to enable sensitive exposure probes (.env, .git)
+                    <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-1.5 text-xs">
+                        <div className="font-semibold text-amber-200 flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5" />
+                          Owner Privacy Lock: Connect API Key or Verify Domain Before Auditing
                         </div>
-                        <div className="text-slate-300">
-                          DNS TXT at{" "}
-                          <code className="text-sky-300 font-mono">
-                            _traceward.{currentAsset.hostname}
-                          </code>{" "}
-                          or{" "}
-                          <code className="text-sky-300 font-mono">
-                            /.well-known/traceward-verify.txt
-                          </code>{" "}
-                          → <code className="text-amber-300 font-mono">{currentAsset.verify_token}</code>
+                        <div className="text-slate-300 leading-relaxed">
+                          Only the real owner can scan pages &amp; view weaknesses. Verify in one step via{" "}
+                          <code className="text-sky-300 font-mono">X-TraceWard-Verify</code> SDK header,{" "}
+                          <code className="text-sky-300 font-mono">&lt;meta name=&quot;traceward-verification&quot;&gt;</code>,{" "}
+                          DNS TXT <code className="text-sky-300 font-mono">_traceward.{currentAsset.hostname}</code>, or{" "}
+                          <code className="text-sky-300 font-mono">/.well-known/traceward-verify.txt</code> →{" "}
+                          <code className="text-amber-300 font-mono">{currentAsset.verify_token}</code>
                         </div>
                       </div>
                       <button
@@ -2769,6 +2814,9 @@ app.use((req, res, next) => {
                           { id: "sqli", label: "SQLi Probe" },
                           { id: "xss", label: "XSS Probe" },
                           { id: "path_traversal", label: "Path Traversal" },
+                          { id: "price_tampering", label: "Price Tampering" },
+                          { id: "idor_probe", label: "IDOR Account Probe" },
+                          { id: "mass_assignment", label: "Mass Assignment" },
                           { id: "error_spike", label: "5xx Spike" },
                           { id: "admin_action", label: "Admin Escalation" },
                         ].map((sim) => (

@@ -10,7 +10,7 @@ process.env.AUTH_SECRET = "test-secret-at-least-thirty-two-bytes-long-1234";
 import { createUserAccount, loginUserAccount, resolveSessionCookie } from "@/lib/auth";
 import { closeDbSafely, getDb } from "@/lib/db";
 import { processIngestedEvents } from "@/lib/detection";
-import { calculateSecurityScore } from "@/lib/scanner";
+import { calculateSecurityScore, runExternalScan } from "@/lib/scanner";
 import { newId } from "@/lib/security";
 
 describe("Tenant isolation, scoring, and live detection engine", () => {
@@ -135,5 +135,61 @@ describe("Tenant isolation, scoring, and live detection engine", () => {
         []
       )
     ).toBe(0);
+  });
+
+  it("blocks scans on unverified assets to prevent outsiders probing other sites", async () => {
+    await expect(runExternalScan(asset1, ws1)).rejects.toThrow(/VERIFICATION_REQUIRED/);
+  });
+
+  it("detects runtime browser price tampering, IDOR enumeration/probes, and mass assignment", async () => {
+    const events = [
+      {
+        eventType: "security.price_tampering" as const,
+        sourceIp: "198.51.100.91",
+        path: "/api/checkout",
+        method: "POST",
+        statusCode: 403,
+        metadata: { clientAmount: 0.01, serverAmount: 99 },
+      },
+      {
+        eventType: "security.mass_assignment" as const,
+        sourceIp: "198.51.100.92",
+        path: "/api/profile",
+        method: "PATCH",
+        statusCode: 403,
+        metadata: { rejectedFields: ["role", "isAdmin"] },
+      },
+      // Simulate 4 sequential 403 object lookups triggering automatic IDOR enumeration detection
+      ...["101", "102", "103", "104"].map((oid) => ({
+        eventType: "http.request" as const,
+        sourceIp: "198.51.100.93",
+        path: `/api/orders/${oid}`,
+        method: "GET",
+        statusCode: 403,
+        actor: "attacker@example.com",
+      })),
+    ];
+
+    const res = await processIngestedEvents({
+      assetId: asset1,
+      workspaceId: ws1,
+      assetName: "Alice Store",
+      webhookUrl: null,
+      events,
+    });
+
+    expect(res.accepted).toBe(6);
+    expect(res.incidentsCreatedOrUpdated).toBe(3);
+
+    const db = await getDb();
+    const rules = (
+      await db
+        .prepare("SELECT DISTINCT rule_code FROM incidents WHERE workspace_id = ?")
+        .all<{ rule_code: string }>(ws1)
+    ).map((r) => r.rule_code);
+
+    expect(rules).toContain("rule-price-tampering");
+    expect(rules).toContain("rule-privilege-escalation");
+    expect(rules).toContain("rule-idor-probe");
   });
 });

@@ -174,6 +174,31 @@ function getRootDomain(hostname: string): string {
   return parts.slice(-2).join(".");
 }
 
+export function htmlContainsVerificationToken(html: string, verifyToken: string): boolean {
+  if (!html || !verifyToken) return false;
+  const escaped = verifyToken.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const metaPatternA = new RegExp(
+    `<meta[^>]*name=["']traceward-verification["'][^>]*content=["'][^"']*${escaped}[^"']*["']`,
+    "i"
+  );
+  const metaPatternB = new RegExp(
+    `<meta[^>]*content=["'][^"']*${escaped}[^"']*["'][^>]*name=["']traceward-verification["']`,
+    "i"
+  );
+  return metaPatternA.test(html) || metaPatternB.test(html);
+}
+
+export function hasPublicScanOptIn(html: string, headers: Headers): boolean {
+  const optHeader = headers.get("x-traceward-public-scan")?.toLowerCase();
+  if (optHeader === "allow" || optHeader === "true") return true;
+  if (headers.get("x-traceward-verify")) return true;
+  return (
+    /<meta[^>]*name=["']traceward-public-scan["'][^>]*content=["']allow["']/i.test(html) ||
+    /<meta[^>]*content=["']allow["'][^>]*name=["']traceward-public-scan["']/i.test(html) ||
+    /<meta[^>]*name=["']traceward-verification["']/i.test(html)
+  );
+}
+
 export function scoreToGrade(score: number): string {
   if (score >= 95) return "A+";
   if (score >= 88) return "A";
@@ -296,12 +321,194 @@ export function inspectHtmlSecurity(html: string, pageOrigin: string): RawFindin
   return findings;
 }
 
+const PRIORITY_ROUTE_RE =
+  /\/(login|signin|signup|register|pricing|checkout|cart|pay|billing|account|profile|settings|admin|dashboard|orders|users|invoices)\b/i;
+const IGNORED_EXT_RE =
+  /\.(?:png|jpe?g|gif|webp|svg|ico|css|js|mjs|map|woff2?|ttf|eot|pdf|zip|gz|xml|txt|json)$/i;
+
+export function discoverSameOriginPages(
+  origin: string,
+  homepageHtml: string,
+  sitemapXml = "",
+  maxPages = 15
+): string[] {
+  const discovered = new Map<string, string>();
+
+  const registerCandidate = (rawHref: string) => {
+    const trimmed = rawHref.trim();
+    if (
+      !trimmed ||
+      trimmed.startsWith("#") ||
+      trimmed.startsWith("mailto:") ||
+      trimmed.startsWith("tel:") ||
+      trimmed.startsWith("javascript:")
+    ) {
+      return;
+    }
+    try {
+      const parsed = new URL(trimmed, origin);
+      if (parsed.origin !== origin) return;
+      if (IGNORED_EXT_RE.test(parsed.pathname)) return;
+      if (/\/(?:logout|signout)\b/i.test(parsed.pathname)) return;
+      const normalizedPath = parsed.pathname === "/" ? "/" : parsed.pathname.replace(/\/+$/, "");
+      if (normalizedPath === "/") return;
+      const cleanUrl = `${origin}${normalizedPath}${parsed.search}`;
+      if (!discovered.has(normalizedPath)) {
+        discovered.set(normalizedPath, cleanUrl);
+      }
+    } catch {
+      // Ignore malformed hrefs
+    }
+  };
+
+  if (sitemapXml) {
+    const locMatches = sitemapXml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi);
+    for (const m of locMatches) {
+      registerCandidate(m[1] ?? "");
+      if (discovered.size >= 80) break;
+    }
+  }
+
+  if (homepageHtml) {
+    const hrefMatches = homepageHtml.matchAll(/<a\b[^>]*\bhref=["']([^"']+)["']/gi);
+    for (const m of hrefMatches) {
+      registerCandidate(m[1] ?? "");
+      if (discovered.size >= 120) break;
+    }
+  }
+
+  const allPaths = Array.from(discovered.entries());
+  allPaths.sort(([pathA], [pathB]) => {
+    const pA = PRIORITY_ROUTE_RE.test(pathA) ? 0 : 1;
+    const pB = PRIORITY_ROUTE_RE.test(pathB) ? 0 : 1;
+    return pA - pB || pathA.localeCompare(pathB);
+  });
+
+  return allPaths.slice(0, Math.max(0, maxPages - 1)).map(([, u]) => u);
+}
+
+const TAMPERABLE_FIELD_RE =
+  /^(?:price|unit_?price|amount|total|subtotal|discount|coupon_?amount|currency|role|is_?admin|admin|plan|tier|credits|balance|user_?id|owner_?id|account_?id)$/i;
+
+export function inspectHtmlFormsAndClientRisks(html: string, pagePath: string): RawFinding[] {
+  if (!html) return [];
+  const findings: RawFinding[] = [];
+  const formMatches = html.match(/<form\b[\s\S]*?<\/form>/gi) ?? [];
+
+  let hasInsecureAction = false;
+  let hasSensitiveGet = false;
+  let hasPostMissingCsrf = false;
+  const tamperableFields = new Set<string>();
+
+  for (const formHtml of formMatches.slice(0, 20)) {
+    const tagMatch = formHtml.match(/^<form\b([^>]*)>/i);
+    const attrs = tagMatch?.[1] ?? "";
+    const methodMatch = attrs.match(/\bmethod=["']?([a-z]+)["']?/i);
+    const method = (methodMatch?.[1] ?? "get").toLowerCase();
+    const actionMatch = attrs.match(/\baction=["']([^"']+)["']/i);
+    const action = actionMatch?.[1] ?? "";
+
+    if (/^http:\/\//i.test(action)) {
+      hasInsecureAction = true;
+    }
+
+    const hasPasswordInput = /<input\b[^>]*\btype=["']?password["']?/i.test(formHtml);
+    if (method === "get" && hasPasswordInput) {
+      hasSensitiveGet = true;
+    }
+
+    if (method === "post") {
+      const hasCsrfField =
+        /<input\b[^>]*\bname=["'][^"']*(?:csrf|_token|xsrf|authenticity_token|__requestverificationtoken)[^"']*["']/i.test(
+          formHtml
+        );
+      if (!hasCsrfField && !action.includes("/api/auth")) {
+        hasPostMissingCsrf = true;
+      }
+    }
+
+    const inputMatches = formHtml.matchAll(/<input\b([^>]*)>/gi);
+    for (const m of inputMatches) {
+      const inputAttrs = m[1] ?? "";
+      const isHidden = /\btype=["']?hidden["']?/i.test(inputAttrs);
+      const nameMatch = inputAttrs.match(/\bname=["']([^"']+)["']/i);
+      const fieldName = nameMatch?.[1]?.trim();
+      if (fieldName && (isHidden || /^(?:price|amount|total|role|is_?admin|credits|balance|user_?id|owner_?id)$/i.test(fieldName)) && TAMPERABLE_FIELD_RE.test(fieldName)) {
+        tamperableFields.add(fieldName);
+      }
+    }
+  }
+
+  if (hasInsecureAction) {
+    findings.push({
+      code: "form-insecure-action",
+      title: "Form submits credentials or data over unencrypted HTTP",
+      category: "Transport Security",
+      severity: "high",
+      evidence: `Found <form action="http://..."> on ${pagePath}.`,
+      remediationSlug: "fix-form-csrf-cache",
+    });
+  }
+
+  if (hasSensitiveGet) {
+    findings.push({
+      code: "sensitive-get-form",
+      title: "Password form uses HTTP GET method (exposes secrets in URL)",
+      category: "Authentication",
+      severity: "high",
+      evidence: `Password input inside GET form on ${pagePath}.`,
+      remediationSlug: "fix-form-csrf-cache",
+    });
+  }
+
+  if (hasPostMissingCsrf) {
+    findings.push({
+      code: "form-csrf-missing",
+      title: "POST form lacks explicit anti-CSRF token field",
+      category: "Access Control",
+      severity: "medium",
+      evidence: `POST form without recognizable CSRF token input on ${pagePath} (ensure SameSite cookies or custom anti-CSRF headers are enforced server-side).`,
+      remediationSlug: "fix-form-csrf-cache",
+    });
+  }
+
+  if (tamperableFields.size > 0) {
+    findings.push({
+      code: "client-tamperable-field",
+      title: "Client-side price, role, or ownership field exposed in HTML form",
+      category: "Business Logic",
+      severity: "high",
+      evidence: `Form on ${pagePath} contains browser-editable field(s): ${Array.from(tamperableFields).slice(0, 6).join(", ")}. Attacker can modify these in DevTools unless server recomputes/verifies from DB/session.`,
+      remediationSlug: "prevent-price-tampering",
+    });
+  }
+
+  return findings;
+}
+
+export function inspectSensitivePageCache(pagePath: string, headers: Headers): RawFinding | null {
+  if (!PRIORITY_ROUTE_RE.test(pagePath)) return null;
+  const cacheControl = (headers.get("cache-control") ?? "").toLowerCase();
+  if (!cacheControl.includes("no-store") && !cacheControl.includes("private")) {
+    return {
+      code: "sensitive-page-cached",
+      title: "Sensitive auth, checkout, or account page missing Cache-Control: no-store",
+      category: "Session & Cookies",
+      severity: "medium",
+      evidence: `${pagePath} returned Cache-Control "${headers.get("cache-control") ?? "(missing)"}" — shared proxies or browser back cache may retain sensitive pages.`,
+      remediationSlug: "fix-form-csrf-cache",
+    };
+  }
+  return null;
+}
+
 export interface PassiveAuditResult {
   finalUrl: string;
   origin: string;
   hostname: string;
   responseMs: number;
   sslDaysRemaining: number | null;
+  htmlBody: string;
   findings: RawFinding[];
   score: number;
   grade: string;
@@ -496,8 +703,11 @@ export async function runPassiveAudit(rawUrl: string): Promise<PassiveAuditResul
         : [];
   findings.push(...inspectSetCookieHeaders(setCookieValues, isHttps));
 
-  // HTML client secret leak, mixed content & SRI audit
+  // HTML client secret leak, mixed content, SRI, forms & sensitive page cache audit
   findings.push(...inspectHtmlSecurity(mainRes.bodyText, finalParsed.origin));
+  findings.push(...inspectHtmlFormsAndClientRisks(mainRes.bodyText, finalParsed.pathname || "/"));
+  const homeCacheFinding = inspectSensitivePageCache(finalParsed.pathname || "/", h);
+  if (homeCacheFinding) findings.push(homeCacheFinding);
 
   // CORS Reflection Check + security.txt + DNS checks in parallel
   const rootDomain = getRootDomain(hostname);
@@ -599,6 +809,7 @@ export async function runPassiveAudit(rawUrl: string): Promise<PassiveAuditResul
     hostname,
     responseMs,
     sslDaysRemaining,
+    htmlBody: mainRes.bodyText.slice(0, 131072),
     findings,
     score,
     grade: scoreToGrade(score),
@@ -628,6 +839,12 @@ export async function runExternalScan(assetId: string, workspaceId: string): Pro
     throw new Error("Asset not found.");
   }
 
+  if (!asset.verified_at) {
+    throw new Error(
+      "VERIFICATION_REQUIRED: Verify domain ownership or connect your TraceWard API key before scanning so outsiders cannot probe or view another site's weaknesses."
+    );
+  }
+
   const scanRunId = newId("scan");
   const startedAt = new Date().toISOString();
 
@@ -639,15 +856,171 @@ export async function runExternalScan(assetId: string, workspaceId: string): Pro
 
   try {
     const passive = await runPassiveAudit(asset.base_url);
-    const findings: RawFinding[] = [...passive.findings];
-    const checksSummary: Record<string, unknown> = {
-      ...passive.checksSummary,
-      verifiedDomain: Boolean(asset.verified_at),
+    const findingsMap = new Map<string, RawFinding & { affectedPaths?: Set<string> }>();
+    const addFinding = (f: RawFinding, pagePath?: string) => {
+      const existing = findingsMap.get(f.code);
+      if (!existing) {
+        findingsMap.set(f.code, {
+          ...f,
+          affectedPaths: pagePath ? new Set([pagePath]) : undefined,
+        });
+      } else if (pagePath) {
+        existing.affectedPaths ??= new Set();
+        existing.affectedPaths.add(pagePath);
+      }
     };
 
-    // Safe sensitive path probes (only when domain ownership is verified)
+    for (const f of passive.findings) {
+      addFinding(f, "/");
+    }
+
+    const auditedPaths: string[] = ["/"];
+
+    // Multi-page same-origin crawl (authorized owner-only, capped at 15 pages)
+    const origin = passive.origin;
+    let sitemapXml = "";
+    try {
+      const smRes = await safeFetch(`${origin}/sitemap.xml`, {
+        method: "GET",
+        followRedirects: false,
+        timeoutMs: 3500,
+        maxBytes: 128 * 1024,
+      });
+      if (smRes.status === 200) {
+        sitemapXml = smRes.bodyText;
+      }
+    } catch {
+      // Optional sitemap
+    }
+
+    const extraPages = discoverSameOriginPages(origin, passive.htmlBody, sitemapXml, 15);
+    for (let i = 0; i < extraPages.length; i += 4) {
+      const batch = extraPages.slice(i, i + 4);
+      await Promise.all(
+        batch.map(async (pageUrl) => {
+          try {
+            const pageRes = await safeFetch(pageUrl, {
+              method: "GET",
+              followRedirects: true,
+              timeoutMs: 4500,
+              maxBytes: 150 * 1024,
+            });
+            const pUrl = new URL(pageRes.finalUrl);
+            if (pUrl.origin !== origin) return;
+            const pPath = pUrl.pathname || "/";
+            auditedPaths.push(pPath);
+            const isHttpsPage = pUrl.protocol === "https:";
+            const ph = pageRes.headers;
+
+            const pageCookies =
+              typeof ph.getSetCookie === "function"
+                ? ph.getSetCookie()
+                : ph.get("set-cookie")
+                  ? [ph.get("set-cookie") as string]
+                  : [];
+            for (const f of inspectSetCookieHeaders(pageCookies, isHttpsPage)) addFinding(f, pPath);
+            for (const f of inspectHtmlSecurity(pageRes.bodyText, origin)) addFinding(f, pPath);
+            for (const f of inspectHtmlFormsAndClientRisks(pageRes.bodyText, pPath)) addFinding(f, pPath);
+            const cacheF = inspectSensitivePageCache(pPath, ph);
+            if (cacheF) addFinding(cacheF, pPath);
+
+            if (!ph.get("content-security-policy")) {
+              addFinding(
+                {
+                  code: "missing-csp",
+                  title: "Missing Content-Security-Policy (CSP) header",
+                  category: "HTTP Headers",
+                  severity: "medium",
+                  evidence: "Response did not include Content-Security-Policy.",
+                  remediationSlug: "add-csp",
+                },
+                pPath
+              );
+            }
+          } catch {
+            // Skip unreachable subpage safely
+          }
+        })
+      );
+    }
+
+    // Passive unauthenticated access exposure checks on common sensitive endpoints
+    const sensitiveEndpointPaths = [
+      "/admin",
+      "/api/users",
+      "/api/orders",
+      "/api/customers",
+      "/api/invoices",
+    ];
+    for (const sp of sensitiveEndpointPaths) {
+      if (auditedPaths.includes(sp)) continue;
+      try {
+        const epRes = await safeFetch(`${origin}${sp}`, {
+          method: "GET",
+          followRedirects: false,
+          timeoutMs: 3000,
+          maxBytes: 24 * 1024,
+        });
+        const ct = (epRes.headers.get("content-type") ?? "").toLowerCase();
+        const body = epRes.bodyText.trim();
+        const looksLikeUserDataJson =
+          ct.includes("application/json") &&
+          epRes.status === 200 &&
+          (body.startsWith("[") || /"(?:email|users|orders|customers|invoices|phone|address)"\s*:/i.test(body));
+        const looksLikeOpenAdminHtml =
+          sp === "/admin" &&
+          ct.includes("text/html") &&
+          epRes.status === 200 &&
+          !/type=["']password["']/i.test(body) &&
+          /(dashboard|users|orders|admin panel|manage users)/i.test(body);
+
+        if (looksLikeUserDataJson || looksLikeOpenAdminHtml) {
+          addFinding({
+            code: "unauthenticated-sensitive-route",
+            title: "Sensitive admin or account endpoint accessible without authentication",
+            category: "Access Control",
+            severity: "critical",
+            evidence: `${origin}${sp} returned HTTP 200 without auth cookies (${looksLikeUserDataJson ? "JSON data payload" : "open admin markup"}).`,
+            remediationSlug: "secure-admin-routes",
+          });
+        }
+      } catch {
+        // Ignore blocked/timeout endpoint checks
+      }
+    }
+
+    const uniqueAudited = Array.from(new Set(auditedPaths));
+    const findings: RawFinding[] = Array.from(findingsMap.values()).map((entry) => {
+      const paths = entry.affectedPaths ? Array.from(entry.affectedPaths) : [];
+      if (paths.length > 1) {
+        return {
+          code: entry.code,
+          title: entry.title,
+          category: entry.category,
+          severity: entry.severity,
+          evidence: `${entry.evidence} (Affected pages: ${paths.slice(0, 5).join(", ")}${paths.length > 5 ? ` +${paths.length - 5} more` : ""})`,
+          remediationSlug: entry.remediationSlug,
+        };
+      }
+      return {
+        code: entry.code,
+        title: entry.title,
+        category: entry.category,
+        severity: entry.severity,
+        evidence: entry.evidence,
+        remediationSlug: entry.remediationSlug,
+      };
+    });
+
+    const checksSummary: Record<string, unknown> = {
+      ...passive.checksSummary,
+      verifiedDomain: true,
+      pagesAudited: uniqueAudited.length,
+      auditedPaths: uniqueAudited.slice(0, 15),
+    };
+
+    // Safe sensitive path probes (domain ownership verified)
     if (asset.verified_at) {
-      const origin = passive.origin;
       const probes: Array<{
         path: string;
         code: string;
@@ -831,9 +1204,16 @@ export async function runExternalScan(assetId: string, workspaceId: string): Pro
       const score = await recalculateAssetScore(asset.id, tx);
       await tx
         .prepare(
-          "UPDATE assets SET last_scan_at = ?, security_score = ?, last_latency_ms = ?, ssl_days_remaining = ? WHERE id = ?"
+          "UPDATE assets SET last_scan_at = ?, security_score = ?, last_latency_ms = ?, ssl_days_remaining = ?, pages_crawled_count = ? WHERE id = ?"
         )
-        .run(completedAt, score, passive.responseMs, passive.sslDaysRemaining, asset.id);
+        .run(
+          completedAt,
+          score,
+          passive.responseMs,
+          passive.sslDaysRemaining,
+          uniqueAudited.length,
+          asset.id
+        );
 
       await tx
         .prepare(

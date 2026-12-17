@@ -217,6 +217,9 @@ const SCHEMA_STATEMENTS: string[] = [
     ssl_days_remaining INTEGER,
     badge_enabled INTEGER NOT NULL DEFAULT 0,
     public_report_token TEXT,
+    verification_method TEXT,
+    sdk_connected_at TEXT,
+    pages_crawled_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
   )`,
@@ -364,6 +367,9 @@ const COLUMN_MIGRATIONS: Array<[table: string, column: string, definition: strin
   ["assets", "ssl_days_remaining", "INTEGER"],
   ["assets", "badge_enabled", "INTEGER NOT NULL DEFAULT 0"],
   ["assets", "public_report_token", "TEXT"],
+  ["assets", "verification_method", "TEXT"],
+  ["assets", "sdk_connected_at", "TEXT"],
+  ["assets", "pages_crawled_count", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 async function initSchema(client: DbClient): Promise<void> {

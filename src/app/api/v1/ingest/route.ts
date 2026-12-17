@@ -4,7 +4,9 @@ import { assertIpNotBlocked } from "@/lib/audit";
 import { getDb } from "@/lib/db";
 import { IngestEventSchema, processIngestedEvents } from "@/lib/detection";
 import { checkSlidingWindow, getClientIpFromHeaders } from "@/lib/rate-limit";
+import { htmlContainsVerificationToken } from "@/lib/scanner";
 import { errorResponse, HttpError, sha256Hex } from "@/lib/security";
+import { safeFetch } from "@/lib/ssrf";
 
 const MAX_BODY_BYTES = 64 * 1024; // 64 KB hard limit
 
@@ -42,7 +44,8 @@ export async function POST(request: Request) {
 
     const keyRow = await db
       .prepare(
-        `SELECT k.id AS key_id, k.asset_id, k.workspace_id, a.name AS asset_name, a.webhook_url, a.webhook_secret, a.brute_force_threshold
+        `SELECT k.id AS key_id, k.asset_id, k.workspace_id, a.name AS asset_name, a.base_url,
+                a.verify_token, a.verified_at, a.webhook_url, a.webhook_secret, a.brute_force_threshold
          FROM api_keys k
          JOIN assets a ON a.id = k.asset_id
          WHERE k.key_hash = ? AND k.revoked_at IS NULL
@@ -53,6 +56,9 @@ export async function POST(request: Request) {
         asset_id: string;
         workspace_id: string;
         asset_name: string;
+        base_url: string;
+        verify_token: string;
+        verified_at: string | null;
         webhook_url: string | null;
         webhook_secret: string | null;
         brute_force_threshold: number;
@@ -108,10 +114,35 @@ export async function POST(request: Request) {
       sourceIp: ev.sourceIp || ip,
     }));
 
-    await db.prepare("UPDATE api_keys SET last_used_at = ? WHERE id = ?").run(
-      new Date().toISOString(),
-      keyRow.key_id
-    );
+    const nowIso = new Date().toISOString();
+    await db.prepare("UPDATE api_keys SET last_used_at = ? WHERE id = ?").run(nowIso, keyRow.key_id);
+    await db.prepare("UPDATE assets SET sdk_connected_at = ? WHERE id = ?").run(nowIso, keyRow.asset_id);
+
+    // If asset isn't verified yet and receives sdk.connected, auto-verify against live domain X-TraceWard-Verify header or meta tag
+    let autoVerified = false;
+    if (!keyRow.verified_at && normalizedEvents.some((ev) => ev.eventType === "sdk.connected")) {
+      try {
+        const res = await safeFetch(keyRow.base_url, {
+          method: "GET",
+          timeoutMs: 4000,
+          maxBytes: 96 * 1024,
+        });
+        const hdr = res.headers.get("x-traceward-verify") ?? res.headers.get("x-traceward-asset");
+        if (
+          (hdr && hdr.includes(keyRow.verify_token)) ||
+          htmlContainsVerificationToken(res.bodyText, keyRow.verify_token)
+        ) {
+          await db
+            .prepare(
+              "UPDATE assets SET verified_at = ?, verification_method = 'api_key' WHERE id = ? AND verified_at IS NULL"
+            )
+            .run(nowIso, keyRow.asset_id);
+          autoVerified = true;
+        }
+      } catch {
+        // Non-fatal: owner can still verify via dashboard button or DNS TXT
+      }
+    }
 
     const result = await processIngestedEvents({
       assetId: keyRow.asset_id,
@@ -123,7 +154,7 @@ export async function POST(request: Request) {
       events: normalizedEvents,
     });
 
-    return NextResponse.json({ ok: true, ...result }, { status: 202 });
+    return NextResponse.json({ ok: true, autoVerified, ...result }, { status: 202 });
   } catch (error) {
     return errorResponse(error, "Failed to process ingested events.");
   }

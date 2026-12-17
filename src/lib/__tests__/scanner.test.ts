@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { buildWebhookDeliveryPayload } from "@/lib/detection";
-import { inspectHtmlSecurity, inspectSetCookieHeaders, scoreToGrade } from "@/lib/scanner";
+import {
+  discoverSameOriginPages,
+  hasPublicScanOptIn,
+  htmlContainsVerificationToken,
+  inspectHtmlFormsAndClientRisks,
+  inspectHtmlSecurity,
+  inspectSensitivePageCache,
+  inspectSetCookieHeaders,
+  scoreToGrade,
+} from "@/lib/scanner";
 import { POST as publicScanPost } from "@/app/api/public-scan/route";
 
 describe("Expanded security scanner, webhooks, and public quick-scan", () => {
@@ -122,5 +131,68 @@ describe("Expanded security scanner, webhooks, and public quick-scan", () => {
     expect(r4.status).toBe(429);
     const data = await r4.json();
     expect(data.code).toBe("PUBLIC_SCAN_LIMIT");
+  });
+
+  it("discovers same-origin priority pages and skips static assets/external origins", () => {
+    const html = `
+      <a href="/about">About</a>
+      <a href="/pricing">Pricing</a>
+      <a href="/checkout">Checkout</a>
+      <a href="/logo.png">Logo</a>
+      <a href="/logout">Logout</a>
+      <a href="https://evil.other/login">External</a>
+    `;
+    const sitemap = `<urlset><url><loc>https://shop.example.com/account</loc></url><url><loc>https://evil.other/p</loc></url></urlset>`;
+    const pages = discoverSameOriginPages("https://shop.example.com", html, sitemap, 10);
+    expect(pages).toEqual([
+      "https://shop.example.com/account",
+      "https://shop.example.com/checkout",
+      "https://shop.example.com/pricing",
+      "https://shop.example.com/about",
+    ]);
+  });
+
+  it("detects browser price/role tamper fields, GET password forms, CSRF gaps, and missing no-store", () => {
+    const html = `
+      <form method="GET" action="http://shop.example.com/login">
+        <input type="password" name="pw" />
+      </form>
+      <form method="POST" action="/checkout">
+        <input type="hidden" name="price" value="49.00" />
+        <input type="hidden" name="role" value="user" />
+      </form>
+    `;
+    const formIssues = inspectHtmlFormsAndClientRisks(html, "/checkout");
+    const codes = formIssues.map((f) => f.code);
+    expect(codes).toContain("form-insecure-action");
+    expect(codes).toContain("sensitive-get-form");
+    expect(codes).toContain("form-csrf-missing");
+    expect(codes).toContain("client-tamperable-field");
+
+    const cacheIssue = inspectSensitivePageCache("/checkout", new Headers({ "cache-control": "public, max-age=60" }));
+    expect(cacheIssue?.code).toBe("sensitive-page-cached");
+
+    const safeCache = inspectSensitivePageCache("/checkout", new Headers({ "cache-control": "no-store, private" }));
+    expect(safeCache).toBeNull();
+  });
+
+  it("validates HTML meta verification tokens and public-scan opt-in markers", () => {
+    expect(
+      htmlContainsVerificationToken(
+        `<head><meta name="traceward-verification" content="tw-verify-abc123" /></head>`,
+        "tw-verify-abc123"
+      )
+    ).toBe(true);
+    expect(
+      htmlContainsVerificationToken(
+        `<head><meta content="tw-verify-other" name="traceward-verification" /></head>`,
+        "tw-verify-abc123"
+      )
+    ).toBe(false);
+
+    expect(
+      hasPublicScanOptIn(`<meta name="traceward-public-scan" content="allow">`, new Headers())
+    ).toBe(true);
+    expect(hasPublicScanOptIn(`<html><body>Hello</body></html>`, new Headers())).toBe(false);
   });
 });

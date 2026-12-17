@@ -10,12 +10,17 @@ import { safeFetch } from "./ssrf";
 export const IngestEventSchema = z.object({
   eventType: z
     .enum([
+      "sdk.connected",
       "auth.login_failed",
       "auth.login_success",
       "http.request",
       "http.suspicious_request",
       "admin.action",
       "error.spike",
+      "security.price_tampering",
+      "security.idor_attempt",
+      "security.mass_assignment",
+      "security.privilege_escalation",
     ])
     .default("http.request"),
   severity: z.enum(["critical", "high", "medium", "low", "info"]).optional(),
@@ -49,6 +54,27 @@ const SQLI_PATTERN =
   /(\bunion\b\s+\bselect\b|'\s*or\s*'?\d+'?\s*=\s*'?\d+|\bor\s+1\s*=\s*1\b|;\s*drop\s+table|\bwaitfor\s+delay\b|\bsleep\(\s*\d+\s*\)|xp_cmdshell)/i;
 const XSS_PATTERN = /(<\s*script\b|javascript:|on(?:error|load|click|mouseover)\s*=)/i;
 const TRAVERSAL_PATTERN = /(\.\.\/|\.\.\\|%2e%2e%2f|%2e%2e\/|\/etc\/passwd|c:\\windows\\win\.ini)/i;
+const OBJECT_ROUTE_RE = /\/(?:api\/)?(?:users?|accounts?|orders?|invoices?|payments?|profiles?|customers?)\/([a-zA-Z0-9_-]{1,64})(?:\/|$)/i;
+
+function hasNumericPriceTampering(meta: Record<string, unknown> | undefined): string | null {
+  if (!meta) return null;
+  const clientAmount = typeof meta.clientAmount === "number" ? meta.clientAmount : undefined;
+  const serverAmount = typeof meta.serverAmount === "number" ? meta.serverAmount : undefined;
+  if (
+    typeof clientAmount === "number" &&
+    typeof serverAmount === "number" &&
+    Math.abs(clientAmount - serverAmount) > 0.001
+  ) {
+    return `client submitted ${clientAmount} vs server expected ${serverAmount}`;
+  }
+  for (const key of ["price", "amount", "total", "quantity"]) {
+    const val = meta[key];
+    if (typeof val === "number" && val <= 0) {
+      return `invalid non-positive ${key}=${val}`;
+    }
+  }
+  return null;
+}
 
 function evaluateEventRules(
   assetId: string,
@@ -60,7 +86,65 @@ function evaluateEventRules(
   const path = event.path || "/";
   const inspectSurface = `${path} ${safeJsonStringify(event.metadata ?? {}, 2048)}`;
 
-  // 1. Brute-force / credential stuffing detection
+  if (event.eventType === "sdk.connected") {
+    return { computedSeverity: "info", triggers: [] };
+  }
+
+  // 1. Price / Quantity / Checkout Tampering detection
+  const priceAnomaly = hasNumericPriceTampering(event.metadata);
+  if (event.eventType === "security.price_tampering" || priceAnomaly) {
+    triggers.push({
+      ruleCode: "rule-price-tampering",
+      title: `Browser price or total tampering blocked on ${truncateStr(path, 55)}`,
+      severity: "critical",
+      summary: `Client-modified checkout price/quantity detected from ${ip}${event.actor ? ` (actor: ${event.actor})` : ""}${priceAnomaly ? `: ${priceAnomaly}` : ""}.`,
+      remediationSlug: "prevent-price-tampering",
+    });
+  }
+
+  // 2. Broken Object-Level Authorization (IDOR / accessing another user's account)
+  if (event.eventType === "security.idor_attempt") {
+    triggers.push({
+      ruleCode: "rule-idor-probe",
+      title: `Cross-account IDOR access attempt on ${truncateStr(path, 55)}`,
+      severity: "critical",
+      summary: `Unauthorized access attempt to another user's record from ${ip}${event.actor ? ` (actor: ${event.actor})` : ""} on ${event.method ?? "GET"} ${truncateStr(path, 100)}.`,
+      remediationSlug: "prevent-idor-access",
+    });
+  } else if (
+    (event.statusCode === 403 || event.statusCode === 404) &&
+    OBJECT_ROUTE_RE.test(path)
+  ) {
+    const idorHits = recordSlidingWindowHit(
+      `rule:idor:${assetId}:${event.actor ? event.actor.toLowerCase() : ip}`,
+      5 * 60 * 1000
+    );
+    if (idorHits >= 4) {
+      triggers.push({
+        ruleCode: "rule-idor-probe",
+        title: `Sequential account / object ID enumeration from ${ip}`,
+        severity: "high",
+        summary: `Detected ${idorHits} denied/missing object lookups on sensitive account/order routes in 5 minutes from ${ip}${event.actor ? ` (actor: ${event.actor})` : ""}.`,
+        remediationSlug: "prevent-idor-access",
+      });
+    }
+  }
+
+  // 3. Privilege Escalation / Mass Assignment detection
+  if (
+    event.eventType === "security.mass_assignment" ||
+    event.eventType === "security.privilege_escalation"
+  ) {
+    triggers.push({
+      ruleCode: "rule-privilege-escalation",
+      title: `Privilege or role tampering attempt on ${truncateStr(path, 55)}`,
+      severity: "high",
+      summary: `Client attempted to inject restricted authorization fields or invoke privileged routes from ${ip}${event.actor ? ` (actor: ${event.actor})` : ""}.`,
+      remediationSlug: "prevent-idor-access",
+    });
+  }
+
+  // 4. Brute-force / credential stuffing detection
   if (event.eventType === "auth.login_failed") {
     const ipHits = recordSlidingWindowHit(`rule:bf:ip:${assetId}:${ip}`, 5 * 60 * 1000);
     const actorHits = event.actor

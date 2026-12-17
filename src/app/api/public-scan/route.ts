@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { checkSlidingWindow, getClientIpFromHeaders } from "@/lib/rate-limit";
-import { runPassiveAudit } from "@/lib/scanner";
+import { hasPublicScanOptIn, runPassiveAudit } from "@/lib/scanner";
 import { assertSameOrigin, errorResponse, HttpError } from "@/lib/security";
+import { safeFetch } from "@/lib/ssrf";
 
 const PublicScanSchema = z.object({
   url: z.string().trim().min(3).max(300),
@@ -16,6 +17,18 @@ const SEVERITY_ORDER: Record<string, number> = {
   info: 1,
 };
 
+const PUBLIC_DEMO_HOST = (() => {
+  try {
+    const u =
+      process.env.NEXT_PUBLIC_SITE_URL ||
+      process.env.RENDER_EXTERNAL_URL ||
+      "https://traceward.onrender.com";
+    return new URL(u).hostname.toLowerCase();
+  } catch {
+    return "traceward.onrender.com";
+  }
+})();
+
 function normalizePublicUrl(raw: string): string {
   const trimmed = raw.trim();
   const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
@@ -23,7 +36,7 @@ function normalizePublicUrl(raw: string): string {
   try {
     parsed = new URL(withScheme);
   } catch {
-    throw new HttpError(400, "Enter a valid website URL (for example https://example.com).");
+    throw new HttpError(400, "Enter a valid website URL (for example https://traceward.onrender.com).");
   }
   if (!parsed.hostname || !parsed.hostname.includes(".")) {
     throw new HttpError(400, "Enter a valid public domain name.");
@@ -44,17 +57,34 @@ export async function POST(request: Request) {
     }
 
     const normalizedUrl = normalizePublicUrl(parsed.data.url);
+    const targetHostname = new URL(normalizedUrl).hostname.toLowerCase();
     const ip = getClientIpFromHeaders(request.headers);
     const limit = checkSlidingWindow(`pubscan:${ip}`, 3, 60 * 60 * 1000);
     if (!limit.allowed) {
       throw new HttpError(
         429,
-        "You used all 3 free quick scans for this hour. Create a free workspace to unlock unlimited scans, copy-paste Fix Guides, and live threat monitoring.",
+        "You used all 3 free quick scans for this hour. Create a free workspace to unlock owner-verified scans, full-site checks, and live threat monitoring.",
         "PUBLIC_SCAN_LIMIT"
       );
     }
 
     try {
+      // Owner-Only Privacy Gate: outsiders cannot view third-party site weaknesses unless that domain explicitly opts in (or is TraceWard's live demo host).
+      if (targetHostname !== PUBLIC_DEMO_HOST) {
+        const preflight = await safeFetch(normalizedUrl, {
+          method: "GET",
+          timeoutMs: 5000,
+          maxBytes: 96 * 1024,
+        });
+        if (!hasPublicScanOptIn(preflight.bodyText, preflight.headers)) {
+          throw new HttpError(
+            403,
+            `Privacy Lock: ${targetHostname} has not opted into public scanning. Only the verified owner who connects a TraceWard API key or verification meta tag can inspect this site's weaknesses.`,
+            "OWNER_VERIFICATION_REQUIRED"
+          );
+        }
+      }
+
       const result = await runPassiveAudit(normalizedUrl);
       const sorted = [...result.findings].sort(
         (a, b) => (SEVERITY_ORDER[b.severity] ?? 0) - (SEVERITY_ORDER[a.severity] ?? 0)

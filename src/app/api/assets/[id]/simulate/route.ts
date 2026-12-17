@@ -7,7 +7,17 @@ import { checkSlidingWindow } from "@/lib/rate-limit";
 import { errorResponse, HttpError } from "@/lib/security";
 
 const SimulateSchema = z.object({
-  scenario: z.enum(["brute_force", "sqli", "xss", "path_traversal", "error_spike", "admin_action"]),
+  scenario: z.enum([
+    "brute_force",
+    "sqli",
+    "xss",
+    "path_traversal",
+    "error_spike",
+    "admin_action",
+    "price_tampering",
+    "idor_probe",
+    "mass_assignment",
+  ]),
 });
 
 export async function POST(
@@ -129,6 +139,48 @@ export async function POST(
             statusCode: 200,
             actor: user.email,
             metadata: { simulated: true, action: "role_updated_to_owner" },
+          },
+        ];
+        break;
+      case "price_tampering":
+        events = [
+          {
+            eventType: "security.price_tampering",
+            sourceIp: attackerIp,
+            userAgent: "Mozilla/5.0 (DevTools-Tamper/1.0)",
+            path: "/api/checkout",
+            method: "POST",
+            statusCode: 403,
+            actor: "buyer@example.com",
+            metadata: { simulated: true, sku: "pro-plan", clientAmount: 0.01, serverAmount: 49.0 },
+          },
+        ];
+        break;
+      case "idor_probe":
+        events = [
+          {
+            eventType: "security.idor_attempt",
+            sourceIp: attackerIp,
+            userAgent: "curl/8.4",
+            path: "/api/orders/ord_9842",
+            method: "GET",
+            statusCode: 403,
+            actor: "user_101@example.com",
+            metadata: { simulated: true, targetOwnerId: "usr_998", callerId: "usr_101" },
+          },
+        ];
+        break;
+      case "mass_assignment":
+        events = [
+          {
+            eventType: "security.mass_assignment",
+            sourceIp: attackerIp,
+            userAgent: "Mozilla/5.0",
+            path: "/api/account/profile",
+            method: "PATCH",
+            statusCode: 403,
+            actor: "user_101@example.com",
+            metadata: { simulated: true, rejectedFields: ["role", "isAdmin", "credits"] },
           },
         ];
         break;

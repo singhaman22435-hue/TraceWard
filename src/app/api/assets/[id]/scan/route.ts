@@ -32,6 +32,13 @@ export async function POST(
       if (message === "Asset not found.") {
         throw new HttpError(404, message, "NOT_FOUND");
       }
+      if (message.startsWith("VERIFICATION_REQUIRED:")) {
+        throw new HttpError(
+          403,
+          message.slice("VERIFICATION_REQUIRED:".length).trim(),
+          "VERIFICATION_REQUIRED"
+        );
+      }
       throw new HttpError(422, message, "SCAN_FAILED");
     }
   } catch (error) {

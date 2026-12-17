@@ -94,7 +94,7 @@ async function runDueScheduledScans() {
       .prepare(
         `SELECT id, workspace_id, scan_interval_hours, last_scan_at
          FROM assets
-         WHERE scan_interval_hours > 0`
+         WHERE scan_interval_hours > 0 AND verified_at IS NOT NULL`
       )
       .all<{
         id: string;
