@@ -15,6 +15,7 @@ import {
   Database,
   Download,
   Eye,
+  Gauge,
   Globe,
   KeyRound,
   LayoutDashboard,
@@ -22,6 +23,7 @@ import {
   LogOut,
   Menu,
   Monitor,
+  Play,
   Plus,
   RefreshCw,
   Search,
@@ -35,6 +37,7 @@ import {
   Users,
   Wrench,
   X,
+  Zap,
 } from "lucide-react";
 import type { AuthUser } from "@/lib/auth";
 import type { FixGuide } from "@/lib/fix-guides";
@@ -263,11 +266,47 @@ interface AnalyticsData {
   browsers: Array<{ browser: string; views: number; sharePct: number }>;
 }
 
+interface LoadTestStageRow {
+  concurrency: number;
+  requests: number;
+  successCount: number;
+  rateLimitedCount: number;
+  errorCount: number;
+  durationMs: number;
+  rps: number;
+  p50Ms: number;
+  p95Ms: number;
+  p99Ms: number;
+  cacheHits: number;
+  haltedByCircuitBreaker?: boolean;
+}
+
+interface LoadTestRunRow {
+  id: string;
+  source: "cloud_ramp" | "cli_runner";
+  target_path: string;
+  peak_concurrency: number;
+  total_requests: number;
+  success_count: number;
+  rate_limited_count: number;
+  error_count: number;
+  max_rps: number;
+  estimated_users: number;
+  p50_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+  cache_hit_ratio: number;
+  status_note: string | null;
+  stages_json: string | null;
+  created_at: string;
+}
+
 type NavView =
   | "overview"
   | "audit"
   | "threats"
   | "analytics"
+  | "capacity"
   | "connect"
   | "outbox"
   | "security"
@@ -278,6 +317,7 @@ const VALID_VIEWS: ReadonlyArray<NavView> = [
   "audit",
   "threats",
   "analytics",
+  "capacity",
   "connect",
   "outbox",
   "security",
@@ -427,6 +467,12 @@ export function SentinelDashboard({
   const [analyticsData, setAnalyticsData] = useState<AnalyticsData | null>(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [simulatingTraffic, setSimulatingTraffic] = useState(false);
+  const [loadTestRuns, setLoadTestRuns] = useState<LoadTestRunRow[]>([]);
+  const [loadTestPath, setLoadTestPath] = useState("/");
+  const [loadMaxConc, setLoadMaxConc] = useState<15 | 30 | 50>(30);
+  const [runningLoadTest, setRunningLoadTest] = useState(false);
+  const [cliRunnerTab, setCliRunnerTab] = useState<"node" | "k6">("node");
+  const [cliVirtualUsers, setCliVirtualUsers] = useState<500 | 1000 | 2500 | 5000>(1000);
 
   // Filters & Incident Notes
   const [findingSearch, setFindingSearch] = useState("");
@@ -738,6 +784,18 @@ export function SentinelDashboard({
         .finally(() => {
           if (!cancelled) setAnalyticsLoading(false);
         });
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (activeView === "capacity" && selectedAssetId) {
+      let cancelled = false;
+      fetch(`/api/assets/${selectedAssetId}/load-test`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (!cancelled && d) setLoadTestRuns((d.runs ?? []) as LoadTestRunRow[]);
+        })
+        .catch(() => {});
       return () => {
         cancelled = true;
       };
@@ -1189,6 +1247,36 @@ export function SentinelDashboard({
     }
   }
 
+  async function handleRunLoadTest(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedAssetId) return;
+    setRunningLoadTest(true);
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/assets/${selectedAssetId}/load-test`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: loadTestPath.trim() || "/", maxConcurrency: loadMaxConc }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setBanner({ kind: "err", text: data.error || "Capacity test could not run." });
+        return;
+      }
+      setBanner({
+        kind: "ok",
+        text: `Capacity check finished: ~${Number(data.summary?.estimatedUsers ?? 0).toLocaleString()} est. active users (${data.summary?.maxRps ?? 0} req/s, p95 ${data.summary?.p95Ms ?? 0}ms).`,
+      });
+      const listRes = await fetch(`/api/assets/${selectedAssetId}/load-test`);
+      if (listRes.ok) {
+        const listData = await listRes.json();
+        setLoadTestRuns((listData.runs ?? []) as LoadTestRunRow[]);
+      }
+    } finally {
+      setRunningLoadTest(false);
+    }
+  }
+
   async function handleRevokeKey(keyId: string) {
     if (!selectedAssetId) return;
     const res = await fetch(`/api/assets/${selectedAssetId}/keys`, {
@@ -1508,6 +1596,61 @@ app.use((req, res, next) => {
         ? expressMiddlewareSnippet
         : curlSnippet;
 
+  const targetTestUrl = `${(currentAsset?.base_url ?? "https://yoursite.com").replace(/\/+$/, "")}${loadTestPath.startsWith("/") ? loadTestPath : `/${loadTestPath}`}`;
+
+  const nodeLoadRunnerSnippet = `// TraceWard High-Scale Local Capacity Runner (${cliVirtualUsers} virtual users, 0 dependencies)
+// Save as loadcheck.mjs and run: TRACEWARD_API_KEY="tw_live_..." node loadcheck.mjs
+const TARGET = "${targetTestUrl}";
+const REPORT_URL = "${origin}/api/v1/benchmark";
+const CONCURRENCY = ${cliVirtualUsers};
+const TOTAL_REQUESTS = ${cliVirtualUsers * 4};
+const API_KEY = process.env.TRACEWARD_API_KEY || "";
+
+let cursor = 0, ok = 0, rl = 0, err = 0;
+const lat = [];
+const t0 = performance.now();
+
+await Promise.all(Array.from({ length: Math.min(CONCURRENCY, 500) }, async () => {
+  while (true) {
+    if (cursor++ >= TOTAL_REQUESTS) break;
+    const s = performance.now();
+    try {
+      const r = await fetch(TARGET, { signal: AbortSignal.timeout(8000) });
+      lat.push(Math.round(performance.now() - s));
+      if (r.status === 429) rl++;
+      else if (r.ok || r.status < 400) ok++;
+      else err++;
+    } catch { lat.push(Math.round(performance.now() - s)); err++; }
+  }
+}));
+
+lat.sort((a, b) => a - b);
+const p = (q) => lat[Math.min(lat.length - 1, Math.floor((q / 100) * lat.length))] || 0;
+const rps = Math.max(1, Math.round((TOTAL_REQUESTS / Math.max(1, performance.now() - t0)) * 1000));
+const payload = { targetPath: "${loadTestPath.startsWith("/") ? loadTestPath : `/${loadTestPath}`}", peakConcurrency: CONCURRENCY, totalRequests: TOTAL_REQUESTS, successCount: ok, rateLimitedCount: rl, errorCount: err, maxRps: rps, p50Ms: p(50), p95Ms: p(95), p99Ms: p(99) };
+console.log("Capacity Report:", payload);
+if (API_KEY) {
+  const up = await fetch(REPORT_URL, { method: "POST", headers: { "content-type": "application/json", "x-api-key": API_KEY }, body: JSON.stringify(payload) });
+  console.log("Synced to TraceWard:", up.status);
+}`;
+
+  const k6LoadRunnerSnippet = `// k6 High-Scale Script (${cliVirtualUsers} VUs) — run: k6 run load.js
+import http from "k6/http";
+import { check } from "k6";
+export const options = {
+  stages: [
+    { duration: "15s", target: ${Math.round(cliVirtualUsers * 0.25)} },
+    { duration: "30s", target: ${cliVirtualUsers} },
+    { duration: "10s", target: 0 },
+  ],
+};
+export default function () {
+  const res = http.get("${targetTestUrl}");
+  check(res, { "status < 400": (r) => r.status < 400 });
+}`;
+
+  const activeLoadSnippet = cliRunnerTab === "node" ? nodeLoadRunnerSnippet : k6LoadRunnerSnippet;
+
   const assetListSummary = assets.find((a) => a.id === selectedAssetId);
   const openFindingsCount =
     assetDetail?.findings.filter((f) => f.status === "open").length ??
@@ -1545,6 +1688,7 @@ app.use((req, res, next) => {
       count: openIncidentsCount,
     },
     { id: "analytics", label: "Traffic & Behavior", icon: BarChart3, iconColor: "text-teal-400" },
+    { id: "capacity", label: "Capacity & Load", icon: Gauge, iconColor: "text-cyan-400" },
     { id: "connect", label: "API & Settings", icon: Code2, iconColor: "text-indigo-400" },
     {
       id: "outbox",
@@ -3481,6 +3625,381 @@ app.use((req, res, next) => {
                       </div>
                     </>
                   )}
+                </div>
+              )}
+
+              {/* VIEW: CAPACITY & LOAD TESTING */}
+              {activeView === "capacity" && (
+                <div className="space-y-6">
+                  <div>
+                    <h1 className="text-base font-semibold text-white flex items-center gap-2">
+                      <Gauge className="w-4 h-4 text-cyan-400" />
+                      Website Capacity &amp; Load Benchmark
+                    </h1>
+                    <p className="text-xs text-slate-400">
+                      Measure max requests/sec, p95 latency degradation, CDN caching, and how many
+                      concurrent browsing users{" "}
+                      <span className="text-sky-300 font-mono">{currentAsset.hostname}</span> can
+                      handle safely.
+                    </p>
+                  </div>
+
+                  {/* Privacy Lock Notice if Unverified */}
+                  {!currentAsset.verified_at && (
+                    <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="text-xs space-y-1">
+                        <div className="font-semibold text-amber-200 flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5" />
+                          Verify Ownership Before Running Cloud Capacity Tests
+                        </div>
+                        <p className="text-slate-300">
+                          Built-in cloud load tests only target owner-verified websites to prevent
+                          unauthorized traffic stress. Verify via SDK header, meta tag, DNS, or
+                          run the Local CLI Runner below.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={verifying}
+                        onClick={handleVerifyDomain}
+                        className="px-3 py-1.5 rounded-md border border-amber-400/35 bg-amber-500/15 hover:bg-amber-500/25 text-xs font-medium text-amber-200 shrink-0 cursor-pointer"
+                      >
+                        {verifying ? "Checking..." : "Verify Ownership"}
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Latest Run Summary Cards */}
+                  {(() => {
+                    const latest = loadTestRuns[0];
+                    let parsedStages: LoadTestStageRow[] = [];
+                    if (latest?.stages_json) {
+                      try {
+                        parsedStages = JSON.parse(latest.stages_json) as LoadTestStageRow[];
+                      } catch {
+                        parsedStages = [];
+                      }
+                    }
+                    const okRate =
+                      latest && latest.total_requests > 0
+                        ? Math.round((latest.success_count / latest.total_requests) * 100)
+                        : 100;
+
+                    return (
+                      <>
+                        {latest && (
+                          <div className="space-y-4">
+                            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3.5">
+                              <div className="rounded-xl border border-cyan-500/30 bg-[#0d1322] p-4">
+                                <div className="text-[11px] text-cyan-300 font-medium">
+                                  Est. Active Users
+                                </div>
+                                <div className="text-2xl font-bold text-white tabular mt-1">
+                                  ~{latest.estimated_users.toLocaleString()}
+                                </div>
+                                <div className="text-[11px] text-slate-400 mt-0.5">
+                                  concurrent visitors
+                                </div>
+                              </div>
+                              <div className="rounded-xl border border-emerald-500/30 bg-[#0d1322] p-4">
+                                <div className="text-[11px] text-emerald-300 font-medium">
+                                  Max Sustainable RPS
+                                </div>
+                                <div className="text-2xl font-bold text-white tabular mt-1">
+                                  {latest.max_rps}
+                                </div>
+                                <div className="text-[11px] text-slate-400 mt-0.5">
+                                  requests / second
+                                </div>
+                              </div>
+                              <div className="rounded-xl border border-amber-500/30 bg-[#0d1322] p-4">
+                                <div className="text-[11px] text-amber-300 font-medium">
+                                  p95 Latency
+                                </div>
+                                <div className="text-2xl font-bold text-white tabular mt-1">
+                                  {latest.p95_ms}ms
+                                </div>
+                                <div className="text-[11px] text-slate-400 mt-0.5 tabular">
+                                  p50 {latest.p50_ms}ms · p99 {latest.p99_ms}ms
+                                </div>
+                              </div>
+                              <div className="rounded-xl border border-sky-500/30 bg-[#0d1322] p-4">
+                                <div className="text-[11px] text-sky-300 font-medium">
+                                  Success Rate
+                                </div>
+                                <div className="text-2xl font-bold text-white tabular mt-1">
+                                  {okRate}%
+                                </div>
+                                <div className="text-[11px] text-slate-400 mt-0.5 tabular">
+                                  {latest.rate_limited_count} 429s · {latest.error_count} err
+                                </div>
+                              </div>
+                              <div className="rounded-xl border border-violet-500/30 bg-[#0d1322] p-4 col-span-2 sm:col-span-1">
+                                <div className="text-[11px] text-violet-300 font-medium">
+                                  Edge Cache Hits
+                                </div>
+                                <div className="text-2xl font-bold text-white tabular mt-1">
+                                  {latest.cache_hit_ratio}%
+                                </div>
+                                <div className="text-[11px] text-slate-400 mt-0.5">
+                                  CDN/cache responses
+                                </div>
+                              </div>
+                            </div>
+
+                            {latest.status_note && (
+                              <div className="rounded-xl border border-cyan-500/25 bg-cyan-500/[0.06] px-4 py-3 text-xs text-cyan-100 flex items-start gap-2.5">
+                                <Zap className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+                                <div>
+                                  <span className="font-semibold text-cyan-300">
+                                    Capacity Diagnosis:{" "}
+                                  </span>
+                                  {latest.status_note}
+                                </div>
+                              </div>
+                            )}
+
+                            {parsedStages.length > 0 && (
+                              <section className="rounded-xl border border-slate-400/15 bg-[#0d1322] p-4 space-y-3">
+                                <div className="flex items-center justify-between">
+                                  <h2 className="text-xs font-semibold text-white">
+                                    Step-Ramp Concurrency Curve ({latest.target_path})
+                                  </h2>
+                                  <span className="text-[11px] text-slate-400">
+                                    Peak tested: {latest.peak_concurrency} workers
+                                  </span>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                                  {parsedStages.map((st, idx) => (
+                                    <div
+                                      key={idx}
+                                      className={`rounded-lg border p-3 space-y-1.5 text-xs ${
+                                        st.haltedByCircuitBreaker
+                                          ? "border-rose-500/40 bg-rose-500/10"
+                                          : "border-slate-400/15 bg-[#070b14]"
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between">
+                                        <span className="font-semibold text-white">
+                                          {st.concurrency} Concurrent
+                                        </span>
+                                        <span className="font-mono text-emerald-300 tabular">
+                                          {st.rps} req/s
+                                        </span>
+                                      </div>
+                                      <div className="text-[11px] text-slate-300 tabular">
+                                        p50 {st.p50Ms}ms · p95 {st.p95Ms}ms
+                                      </div>
+                                      <div className="text-[11px] text-slate-400 tabular">
+                                        {st.successCount}/{st.requests} ok
+                                        {st.rateLimitedCount > 0 ? ` · ${st.rateLimitedCount} 429s` : ""}
+                                        {st.errorCount > 0 ? ` · ${st.errorCount} err` : ""}
+                                      </div>
+                                      {st.haltedByCircuitBreaker && (
+                                        <div className="text-[10px] font-semibold text-rose-300">
+                                          Auto-stopped (threshold reached)
+                                        </div>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              </section>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Safe Cloud Benchmark Form */}
+                        <form
+                          onSubmit={handleRunLoadTest}
+                          className="rounded-xl border border-slate-400/15 bg-[#0d1322] p-4 space-y-3"
+                        >
+                          <div className="flex items-center justify-between gap-2 border-b border-slate-400/15 pb-3">
+                            <div className="text-xs font-semibold text-white flex items-center gap-2">
+                              <Play className="w-3.5 h-3.5 text-cyan-400" />
+                              1-Click Cloud Step-Ramp Check (Safe Circuit-Broken Probe)
+                            </div>
+                            <span className="text-[11px] text-slate-400">
+                              Auto-stops if 5xx &ge; 15% or p95 &ge; 2.5s
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                            <div className="sm:col-span-5">
+                              <label
+                                htmlFor="load-test-path"
+                                className="block text-xs font-medium text-slate-300 mb-1"
+                              >
+                                Target Route Path
+                              </label>
+                              <input
+                                id="load-test-path"
+                                type="text"
+                                value={loadTestPath}
+                                onChange={(e) => setLoadTestPath(e.target.value)}
+                                placeholder="/"
+                                className="w-full rounded-md border border-slate-400/20 bg-[#070b14] px-3 py-1.5 text-xs font-mono text-white"
+                              />
+                            </div>
+                            <div className="sm:col-span-4">
+                              <label
+                                htmlFor="load-max-conc"
+                                className="block text-xs font-medium text-slate-300 mb-1"
+                              >
+                                Peak Concurrency Profile
+                              </label>
+                              <select
+                                id="load-max-conc"
+                                value={loadMaxConc}
+                                onChange={(e) =>
+                                  setLoadMaxConc(Number(e.target.value) as 15 | 30 | 50)
+                                }
+                                className="w-full rounded-md border border-slate-400/20 bg-[#070b14] px-3 py-1.5 text-xs text-white"
+                              >
+                                <option value={15}>Light Check (up to 15 workers / 70 req)</option>
+                                <option value={30}>Standard Check (up to 30 workers / 130 req)</option>
+                                <option value={50}>Stress Check (up to 50 workers / 200 req)</option>
+                              </select>
+                            </div>
+                            <div className="sm:col-span-3">
+                              <button
+                                type="submit"
+                                disabled={runningLoadTest || !currentAsset.verified_at}
+                                className="w-full py-1.5 px-3 rounded-md bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+                              >
+                                {runningLoadTest ? "Running Ramp..." : "Run Safe Capacity Test"}
+                              </button>
+                            </div>
+                          </div>
+                        </form>
+
+                        {/* High-Scale CLI Runner (500 - 10,000+ Virtual Users) */}
+                        <section className="rounded-xl border border-slate-400/15 bg-[#0d1322] overflow-hidden">
+                          <div className="px-4 py-3 border-b border-slate-400/15 bg-[#11192c] flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <h2 className="text-xs font-semibold text-white">
+                                High-Scale Stress Runner (500 – 5,000+ Virtual Users)
+                              </h2>
+                              <p className="text-[11px] text-slate-400">
+                                Run from your own machine or CI/CD — automatically syncs results to
+                                this dashboard via <code className="font-mono text-sky-300">POST /api/v1/benchmark</code>.
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <select
+                                aria-label="Virtual user count"
+                                value={cliVirtualUsers}
+                                onChange={(e) =>
+                                  setCliVirtualUsers(Number(e.target.value) as 500 | 1000 | 2500 | 5000)
+                                }
+                                className="rounded border border-slate-400/20 bg-[#070b14] px-2 py-1 text-xs text-white"
+                              >
+                                <option value={500}>500 Users</option>
+                                <option value={1000}>1,000 Users</option>
+                                <option value={2500}>2,500 Users</option>
+                                <option value={5000}>5,000 Users</option>
+                              </select>
+                              <div className="flex rounded bg-[#070b14] border border-slate-400/20 p-0.5 text-xs">
+                                <button
+                                  type="button"
+                                  onClick={() => setCliRunnerTab("node")}
+                                  className={`px-2 py-0.5 rounded cursor-pointer ${
+                                    cliRunnerTab === "node" ? "bg-blue-600 text-white" : "text-slate-300"
+                                  }`}
+                                >
+                                  Node.js
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setCliRunnerTab("k6")}
+                                  className={`px-2 py-0.5 rounded cursor-pointer ${
+                                    cliRunnerTab === "k6" ? "bg-blue-600 text-white" : "text-slate-300"
+                                  }`}
+                                >
+                                  k6
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => copyText(activeLoadSnippet, "load-cli-snippet")}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-sky-400/35 bg-sky-500/15 text-xs text-sky-200 cursor-pointer"
+                              >
+                                <Copy className="w-3 h-3" />
+                                {copiedId === "load-cli-snippet" ? "Copied" : "Copy Script"}
+                              </button>
+                            </div>
+                          </div>
+                          <pre className="p-4 text-xs font-mono text-slate-200 bg-[#070b14] whitespace-pre-wrap break-all">
+                            {activeLoadSnippet}
+                          </pre>
+                        </section>
+
+                        {/* Benchmark Run History Table */}
+                        <section className="rounded-xl border border-slate-400/15 bg-[#0d1322] overflow-hidden">
+                          <div className="px-4 py-3 border-b border-slate-400/15 bg-[#11192c] flex items-center justify-between">
+                            <h2 className="text-xs font-semibold text-white">
+                              Capacity Benchmark History ({loadTestRuns.length})
+                            </h2>
+                          </div>
+                          {loadTestRuns.length === 0 ? (
+                            <div className="p-8 text-center text-xs text-slate-400">
+                              No benchmark runs recorded yet. Run a Safe Cloud Step-Ramp test or
+                              upload a CLI runner report above.
+                            </div>
+                          ) : (
+                            <div tabIndex={0} role="region" aria-label="Capacity test runs" className="table-wrapper border-0 rounded-none">
+                              <table className="sg-table">
+                                <thead>
+                                  <tr>
+                                    <th>Source</th>
+                                    <th>Route</th>
+                                    <th>Est. Users</th>
+                                    <th>Max RPS</th>
+                                    <th>p95</th>
+                                    <th>Success</th>
+                                    <th>Run Time</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {loadTestRuns.map((run) => (
+                                    <tr key={run.id}>
+                                      <th>
+                                        <span
+                                          className={`px-2 py-0.5 rounded text-[10px] border uppercase ${
+                                            run.source === "cloud_ramp"
+                                              ? "border-cyan-500/30 bg-cyan-500/15 text-cyan-300"
+                                              : "border-violet-500/30 bg-violet-500/15 text-violet-300"
+                                          }`}
+                                        >
+                                          {run.source === "cloud_ramp" ? "Cloud Ramp" : "CLI Runner"}
+                                        </span>
+                                      </th>
+                                      <td data-label="Route" className="font-mono text-xs text-sky-300">
+                                        {run.target_path}
+                                      </td>
+                                      <td data-label="Est. Users" className="font-bold text-white tabular">
+                                        ~{run.estimated_users.toLocaleString()}
+                                      </td>
+                                      <td data-label="Max RPS" className="font-mono text-emerald-300 tabular">
+                                        {run.max_rps} /s
+                                      </td>
+                                      <td data-label="p95" className="tabular text-slate-200">
+                                        {run.p95_ms}ms
+                                      </td>
+                                      <td data-label="Success" className="tabular text-slate-300">
+                                        {run.success_count}/{run.total_requests}
+                                      </td>
+                                      <td data-label="Run Time" className="text-xs text-slate-400 tabular">
+                                        {formatTime(run.created_at)}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </section>
+                      </>
+                    );
+                  })()}
                 </div>
               )}
 

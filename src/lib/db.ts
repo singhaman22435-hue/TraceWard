@@ -355,6 +355,29 @@ const SCHEMA_STATEMENTS: string[] = [
     FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
   )`,
+  `CREATE TABLE IF NOT EXISTS load_test_runs (
+    id TEXT PRIMARY KEY,
+    asset_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('cloud_ramp', 'cli_runner')),
+    target_path TEXT NOT NULL,
+    peak_concurrency INTEGER NOT NULL,
+    total_requests INTEGER NOT NULL,
+    success_count INTEGER NOT NULL,
+    rate_limited_count INTEGER NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    max_rps INTEGER NOT NULL DEFAULT 0,
+    estimated_users INTEGER NOT NULL DEFAULT 0,
+    p50_ms INTEGER NOT NULL DEFAULT 0,
+    p95_ms INTEGER NOT NULL DEFAULT 0,
+    p99_ms INTEGER NOT NULL DEFAULT 0,
+    cache_hit_ratio INTEGER NOT NULL DEFAULT 0,
+    status_note TEXT,
+    stages_json TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_users_created ON users(created_at ASC)`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash)`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)`,
@@ -370,6 +393,7 @@ const SCHEMA_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_logs(actor_user_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_visits_asset_created ON page_visits(asset_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_visits_asset_session ON page_visits(asset_id, session_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_load_tests_asset_created ON load_test_runs(asset_id, created_at DESC)`,
 ];
 
 const COLUMN_MIGRATIONS: Array<[table: string, column: string, definition: string]> = [

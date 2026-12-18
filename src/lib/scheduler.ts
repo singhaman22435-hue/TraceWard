@@ -61,6 +61,20 @@ export async function runRetentionSweep(retentionDaysOverride?: number): Promise
         .run()
     ).changes;
 
+    // Keep at most the newest 50 load_test_runs per asset
+    await tx
+      .prepare(
+        `DELETE FROM load_test_runs
+         WHERE id NOT IN (
+           SELECT lt.id FROM load_test_runs lt
+           WHERE (
+             SELECT COUNT(*) FROM load_test_runs lt2
+             WHERE lt2.asset_id = lt.asset_id AND lt2.created_at >= lt.created_at
+           ) <= 50
+         )`
+      )
+      .run();
+
     return { expiredSessions, expiredBans, prunedEvents, prunedScans };
   });
 

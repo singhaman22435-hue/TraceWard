@@ -11,10 +11,11 @@ export function proxy(request: NextRequest) {
   }
 
   // Enforce Same-Origin / CSRF guard on cookie-authenticated API mutations
-  // Exempt /api/v1/ingest (x-api-key) and /api/v1/track (tw_trk_ origin-verified beacon)
+  // Exempt /api/v1/ingest (x-api-key), /api/v1/benchmark (x-api-key), and /api/v1/track (tw_trk_ origin-verified beacon)
   if (
     pathname.startsWith("/api/") &&
     pathname !== "/api/v1/ingest" &&
+    pathname !== "/api/v1/benchmark" &&
     pathname !== "/api/v1/track" &&
     MUTATING_METHODS.has(method)
   ) {

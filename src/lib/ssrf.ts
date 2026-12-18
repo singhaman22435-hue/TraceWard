@@ -227,7 +227,7 @@ function pinnedLookup(pinnedIp: string) {
   };
 }
 
-function requestWithPinnedIp(
+export function requestWithPinnedIp(
   targetUrl: URL,
   pinnedIp: string,
   options: {
