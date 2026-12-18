@@ -88,12 +88,16 @@ export function generateApiKey(): {
   keyPrefix: string;
   keyHash: string;
 } {
-  const rawKey = `sg_live_${crypto.randomBytes(24).toString("base64url")}`;
+  const rawKey = `tw_live_${crypto.randomBytes(24).toString("base64url")}`;
   return {
     rawKey,
     keyPrefix: rawKey.slice(0, 14),
     keyHash: sha256Hex(rawKey),
   };
+}
+
+export function generateTrackingToken(): string {
+  return `tw_trk_${crypto.randomBytes(16).toString("base64url")}`;
 }
 
 export function truncateStr(value: string | null | undefined, maxLen: number): string {

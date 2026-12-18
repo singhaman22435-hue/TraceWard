@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   generateApiKey,
+  generateTrackingToken,
   hashPassword,
   safeEqualString,
   safeJsonStringify,
@@ -17,11 +18,14 @@ describe("Security primitives", () => {
     expect(verifyPassword("anything", "malformed-hash")).toBe(false);
   });
 
-  it("generates prefixed API keys with matching SHA-256 hashes", () => {
+  it("generates branded tw_live_ API keys and tw_trk_ tracking tokens", () => {
     const key = generateApiKey();
-    expect(key.rawKey.startsWith("sg_live_")).toBe(true);
+    expect(key.rawKey.startsWith("tw_live_")).toBe(true);
     expect(key.keyPrefix).toBe(key.rawKey.slice(0, 14));
     expect(key.keyHash).toMatch(/^[0-9a-f]{64}$/);
+
+    const trk = generateTrackingToken();
+    expect(trk.startsWith("tw_trk_")).toBe(true);
   });
 
   it("handles constant-time string comparisons safely", () => {

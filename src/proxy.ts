@@ -11,10 +11,11 @@ export function proxy(request: NextRequest) {
   }
 
   // Enforce Same-Origin / CSRF guard on cookie-authenticated API mutations
-  // Exempt /api/v1/ingest which authenticates via x-api-key header
+  // Exempt /api/v1/ingest (x-api-key) and /api/v1/track (tw_trk_ origin-verified beacon)
   if (
     pathname.startsWith("/api/") &&
     pathname !== "/api/v1/ingest" &&
+    pathname !== "/api/v1/track" &&
     MUTATING_METHODS.has(method)
   ) {
     const secFetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();

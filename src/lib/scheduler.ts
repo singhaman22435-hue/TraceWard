@@ -43,6 +43,7 @@ export async function runRetentionSweep(retentionDaysOverride?: number): Promise
       await tx.prepare("DELETE FROM security_events WHERE created_at < ?").run(eventCutoffIso)
     ).changes;
     await tx.prepare("DELETE FROM alert_outbox WHERE created_at < ?").run(outboxCutoffIso);
+    await tx.prepare("DELETE FROM page_visits WHERE created_at < ?").run(outboxCutoffIso);
 
     // Keep at most the newest 50 scan_runs per asset
     const prunedScans = (

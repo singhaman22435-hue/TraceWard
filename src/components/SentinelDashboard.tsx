@@ -4,20 +4,24 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Bell,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Code2,
   Copy,
   Database,
   Download,
+  Eye,
   Globe,
   KeyRound,
   LayoutDashboard,
   Lock,
   LogOut,
   Menu,
+  Monitor,
   Plus,
   RefreshCw,
   Search,
@@ -25,6 +29,7 @@ import {
   ShieldAlert,
   ShieldBan,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Trash2,
   Users,
@@ -56,6 +61,7 @@ interface AssetSummary {
   verification_method?: string | null;
   sdk_connected_at?: string | null;
   pages_crawled_count?: number;
+  tracking_token?: string | null;
   scan_interval_hours?: number;
   brute_force_threshold?: number;
   open_findings: number;
@@ -216,12 +222,62 @@ interface AdminOverviewData {
   blockedIps: BlockedIpRow[];
 }
 
-type NavView = "overview" | "audit" | "threats" | "connect" | "outbox" | "security" | "admin";
+interface AnalyticsData {
+  range: "24h" | "7d" | "30d" | "90d";
+  trackingToken: string | null;
+  summary: {
+    liveVisitors5m: number;
+    todayVisitors: number;
+    todayViews: number;
+    weekVisitors: number;
+    weekViews: number;
+    monthVisitors: number;
+    monthViews: number;
+    rangeVisitors: number;
+    rangeViews: number;
+    avgDurationMs: number;
+    bounceRatePct: number;
+  };
+  series: Array<{
+    key: string;
+    label: string;
+    views: number;
+    visitors: number;
+    avgDurationMs: number;
+  }>;
+  topPages: Array<{
+    path: string;
+    views: number;
+    uniqueVisitors: number;
+    avgDurationMs: number;
+    totalDurationMs: number;
+    sharePct: number;
+  }>;
+  topReferrers: Array<{
+    referrer: string;
+    views: number;
+    visitors: number;
+    sharePct: number;
+  }>;
+  devices: Array<{ device: string; views: number; sharePct: number }>;
+  browsers: Array<{ browser: string; views: number; sharePct: number }>;
+}
+
+type NavView =
+  | "overview"
+  | "audit"
+  | "threats"
+  | "analytics"
+  | "connect"
+  | "outbox"
+  | "security"
+  | "admin";
 
 const VALID_VIEWS: ReadonlyArray<NavView> = [
   "overview",
   "audit",
   "threats",
+  "analytics",
   "connect",
   "outbox",
   "security",
@@ -293,6 +349,16 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function formatDuration(ms: number): string {
+  const secs = Math.max(0, Math.round(ms / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  if (mins < 60) return `${mins}m ${rem}s`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m`;
+}
+
 function ScoreRing({ score }: { score: number }) {
   const radius = 28;
   const circumference = 2 * Math.PI * radius;
@@ -356,6 +422,11 @@ export function SentinelDashboard({
   const [simulating, setSimulating] = useState<string | null>(null);
   const [simulatorOpen, setSimulatorOpen] = useState(false);
   const [snippetTab, setSnippetTab] = useState<"nextjs" | "express" | "curl">("nextjs");
+  const [newKeyName, setNewKeyName] = useState("");
+  const [analyticsRange, setAnalyticsRange] = useState<"24h" | "7d" | "30d" | "90d">("30d");
+  const [analyticsData, setAnalyticsData] = useState<AnalyticsData | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [simulatingTraffic, setSimulatingTraffic] = useState(false);
 
   // Filters & Incident Notes
   const [findingSearch, setFindingSearch] = useState("");
@@ -653,6 +724,24 @@ export function SentinelDashboard({
         cancelled = true;
       };
     }
+    if (activeView === "analytics" && selectedAssetId) {
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (!cancelled) setAnalyticsLoading(true);
+      });
+      fetch(`/api/assets/${selectedAssetId}/analytics?range=${analyticsRange}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (!cancelled && d) setAnalyticsData(d as AnalyticsData);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) setAnalyticsLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
     if (activeView === "admin" && initialUser.isPlatformAdmin) {
       let cancelled = false;
       const qs = adminUserSearch.trim() ? `?q=${encodeURIComponent(adminUserSearch.trim())}` : "";
@@ -666,7 +755,7 @@ export function SentinelDashboard({
         cancelled = true;
       };
     }
-  }, [activeView, initialUser.isPlatformAdmin, adminUserSearch]);
+  }, [activeView, selectedAssetId, analyticsRange, initialUser.isPlatformAdmin, adminUserSearch]);
 
   // Mobile navigation drawer <dialog> sync
   useEffect(() => {
@@ -1055,17 +1144,48 @@ export function SentinelDashboard({
     }
   }
 
-  async function handleCreateKey() {
+  async function handleCreateKey(e?: React.FormEvent) {
+    e?.preventDefault();
     if (!selectedAssetId) return;
+    const label = newKeyName.trim() || `Backend Key ${new Date().toLocaleTimeString()}`;
     const res = await fetch(`/api/assets/${selectedAssetId}/keys`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: `Runtime Key ${new Date().toLocaleTimeString()}` }),
+      body: JSON.stringify({ name: label }),
     });
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.apiKey?.rawKey) {
       setRevealedKey(data.apiKey.rawKey);
+      setNewKeyName("");
+      setBanner({ kind: "ok", text: `Generated API key "${label}" (tw_live_...). Copy it now.` });
       await loadAssetDetail(selectedAssetId);
+    }
+  }
+
+  async function handleSimulateTraffic() {
+    if (!selectedAssetId) return;
+    setSimulatingTraffic(true);
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/assets/${selectedAssetId}/analytics/simulate`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        setBanner({ kind: "err", text: "Failed to simulate sample visitor traffic." });
+        return;
+      }
+      const nextRes = await fetch(
+        `/api/assets/${selectedAssetId}/analytics?range=${analyticsRange}`
+      );
+      if (nextRes.ok) {
+        setAnalyticsData(await nextRes.json());
+      }
+      setBanner({
+        kind: "ok",
+        text: "Generated 18 sample visits across Today, 7d & 30d so you can preview traffic & time spent.",
+      });
+    } finally {
+      setSimulatingTraffic(false);
     }
   }
 
@@ -1374,8 +1494,12 @@ app.use((req, res, next) => {
 
   const curlSnippet = `curl -X POST "${origin}/api/v1/ingest" \\
   -H "Content-Type: application/json" \\
-  -H "x-api-key: YOUR_SG_LIVE_KEY" \\
+  -H "x-api-key: YOUR_TW_LIVE_KEY" \\
   -d '{"eventType":"auth.login_failed","sourceIp":"198.51.100.10","path":"/login","method":"POST","statusCode":401,"actor":"user@example.com"}'`;
+
+  const trackerTokenHint =
+    assetDetail?.asset?.tracking_token ?? currentAsset?.tracking_token ?? "tw_trk_YOUR_SITE_KEY";
+  const trackerScriptTag = `<script src="${origin}/api/v1/track.js" data-key="${trackerTokenHint}" defer></script>`;
 
   const activeSnippet =
     snippetTab === "nextjs"
@@ -1420,6 +1544,7 @@ app.use((req, res, next) => {
       iconColor: "text-rose-400",
       count: openIncidentsCount,
     },
+    { id: "analytics", label: "Traffic & Behavior", icon: BarChart3, iconColor: "text-teal-400" },
     { id: "connect", label: "API & Settings", icon: Code2, iconColor: "text-indigo-400" },
     {
       id: "outbox",
@@ -3027,37 +3152,383 @@ app.use((req, res, next) => {
                 </div>
               )}
 
+              {/* VIEW: TRAFFIC & BEHAVIOR ANALYTICS */}
+              {activeView === "analytics" && (
+                <div className="space-y-6">
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <div>
+                      <h1 className="text-base font-semibold text-white flex items-center gap-2">
+                        <BarChart3 className="w-4 h-4 text-teal-400" />
+                        Website Traffic &amp; User Engagement
+                      </h1>
+                      <p className="text-xs text-slate-400">
+                        Live visitors, daily/weekly/monthly traffic, and exact time spent per page on{" "}
+                        <span className="text-sky-300 font-mono">{currentAsset.hostname}</span>.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex rounded-lg bg-[#0d1322] border border-slate-400/20 p-0.5 text-xs">
+                        {(
+                          [
+                            { id: "24h", label: "Today" },
+                            { id: "7d", label: "7 Days" },
+                            { id: "30d", label: "30 Days" },
+                            { id: "90d", label: "90 Days" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setAnalyticsRange(opt.id)}
+                            className={`px-2.5 py-1 rounded-md transition cursor-pointer ${
+                              analyticsRange === opt.id
+                                ? "bg-teal-600 text-white font-medium"
+                                : "text-slate-300 hover:text-white"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={simulatingTraffic}
+                        onClick={handleSimulateTraffic}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-teal-500/35 bg-teal-500/10 hover:bg-teal-500/20 text-xs font-medium text-teal-200 cursor-pointer disabled:opacity-60"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        {simulatingTraffic ? "Generating..." : "Simulate Sample Traffic"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Embed 1-Line Tracker Prompt */}
+                  <div className="rounded-xl border border-teal-500/25 bg-teal-500/[0.06] p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <div className="text-xs font-semibold text-teal-200 flex items-center gap-1.5">
+                        <Eye className="w-3.5 h-3.5" />
+                        Frontend Tracker Key (<code className="font-mono">{trackerTokenHint}</code>) — Browser-Safe
+                      </div>
+                      <p className="text-[11px] text-slate-300">
+                        Paste this 1-line script inside your website&apos;s <code className="font-mono">&lt;head&gt;</code> or Next.js layout (cookie-free, respects privacy, never exposes your secret <code className="font-mono text-sky-300">tw_live_</code> backend key).
+                      </p>
+                      <code className="block mt-1.5 rounded bg-[#070b14] border border-slate-400/20 px-2.5 py-1.5 text-[11px] font-mono text-emerald-300 overflow-x-auto">
+                        {trackerScriptTag}
+                      </code>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => copyText(trackerScriptTag, "tracker-tag")}
+                      className="px-3 py-1.5 rounded-md bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white inline-flex items-center gap-1.5 shrink-0 self-start lg:self-center cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      {copiedId === "tracker-tag" ? "Copied Script" : "Copy Script"}
+                    </button>
+                  </div>
+
+                  {analyticsLoading && !analyticsData ? (
+                    <div className="rounded-xl border border-slate-400/15 bg-[#0d1322] p-10 text-center text-xs text-slate-400">
+                      Loading website traffic &amp; engagement metrics...
+                    </div>
+                  ) : (
+                    <>
+                      {/* 5 Visitor & Engagement KPIs */}
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">
+                        <div className="rounded-xl border border-emerald-500/30 bg-[#0d1322] p-4">
+                          <div className="text-[11px] text-emerald-300 font-medium flex items-center gap-1.5">
+                            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                            Live Now (5m)
+                          </div>
+                          <div className="text-2xl font-bold text-white tabular mt-1">
+                            {analyticsData?.summary.liveVisitors5m ?? 0}
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">active visitor(s)</div>
+                        </div>
+
+                        <div className="rounded-xl border border-sky-500/30 bg-[#0d1322] p-4">
+                          <div className="text-[11px] text-sky-300 font-medium">Today (24h)</div>
+                          <div className="text-2xl font-bold text-white tabular mt-1">
+                            {analyticsData?.summary.todayVisitors ?? 0}
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5 tabular">
+                            {analyticsData?.summary.todayViews ?? 0} pageview(s)
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl border border-indigo-500/30 bg-[#0d1322] p-4">
+                          <div className="text-[11px] text-indigo-300 font-medium">This Week (7d)</div>
+                          <div className="text-2xl font-bold text-white tabular mt-1">
+                            {analyticsData?.summary.weekVisitors ?? 0}
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5 tabular">
+                            {analyticsData?.summary.weekViews ?? 0} pageview(s)
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl border border-violet-500/30 bg-[#0d1322] p-4">
+                          <div className="text-[11px] text-violet-300 font-medium">This Month (30d)</div>
+                          <div className="text-2xl font-bold text-white tabular mt-1">
+                            {analyticsData?.summary.monthVisitors ?? 0}
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5 tabular">
+                            {analyticsData?.summary.monthViews ?? 0} pageview(s)
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl border border-amber-500/30 bg-[#0d1322] p-4 col-span-2 sm:col-span-1">
+                          <div className="text-[11px] text-amber-300 font-medium flex items-center gap-1.5">
+                            <Clock className="w-3.5 h-3.5" />
+                            Avg Time Spent
+                          </div>
+                          <div className="text-2xl font-bold text-white tabular mt-1">
+                            {formatDuration(analyticsData?.summary.avgDurationMs ?? 0)}
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5 tabular">
+                            {analyticsData?.summary.bounceRatePct ?? 0}% single-page bounce
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Visitor Trend Chart */}
+                      <section className="rounded-xl border border-slate-400/15 bg-[#0d1322] p-4 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <h2 className="text-xs font-semibold text-white">
+                            Visitors &amp; Pageviews Trend ({analyticsRange})
+                          </h2>
+                          <span className="text-[11px] text-slate-400 tabular">
+                            {analyticsData?.summary.rangeVisitors ?? 0} unique ·{" "}
+                            {analyticsData?.summary.rangeViews ?? 0} total views
+                          </span>
+                        </div>
+                        {(() => {
+                          const pts = analyticsData?.series ?? [];
+                          const maxVal = Math.max(1, ...pts.map((p) => p.views));
+                          return (
+                            <div className="h-44 flex items-end gap-1 pt-4 border-t border-slate-400/10 overflow-x-auto">
+                              {pts.map((pt) => {
+                                const viewH = Math.max(4, Math.round((pt.views / maxVal) * 100));
+                                const visH = Math.max(
+                                  pt.visitors > 0 ? 4 : 0,
+                                  Math.round((pt.visitors / maxVal) * 100)
+                                );
+                                return (
+                                  <div
+                                    key={pt.key}
+                                    title={`${pt.label}: ${pt.visitors} visitor(s), ${pt.views} view(s), avg ${formatDuration(pt.avgDurationMs)}`}
+                                    className="flex-1 min-w-[10px] h-full flex flex-col justify-end items-center group"
+                                  >
+                                    <div className="w-full max-w-[18px] h-full flex items-end justify-center gap-0.5">
+                                      <div
+                                        style={{ height: `${pt.views > 0 ? viewH : 2}%` }}
+                                        className={`w-1/2 rounded-t transition-all ${
+                                          pt.views > 0 ? "bg-sky-500/70 group-hover:bg-sky-400" : "bg-slate-800/70"
+                                        }`}
+                                      />
+                                      <div
+                                        style={{ height: `${pt.visitors > 0 ? visH : 2}%` }}
+                                        className={`w-1/2 rounded-t transition-all ${
+                                          pt.visitors > 0 ? "bg-emerald-400 group-hover:bg-emerald-300" : "bg-slate-800/70"
+                                        }`}
+                                      />
+                                    </div>
+                                    <span className="text-[9px] text-slate-500 mt-1 truncate max-w-full">
+                                      {pts.length <= 14 || pts.indexOf(pt) % 5 === 0 ? pt.label : ""}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          );
+                        })()}
+                        <div className="flex items-center gap-4 text-[11px] text-slate-400">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-2.5 h-2.5 rounded-sm bg-sky-500/70" /> Pageviews
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-2.5 h-2.5 rounded-sm bg-emerald-400" /> Unique Visitors
+                          </span>
+                        </div>
+                      </section>
+
+                      {/* Where Users Spend Time + Sources & Devices */}
+                      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                        <section className="lg:col-span-7 rounded-xl border border-slate-400/15 bg-[#0d1322] overflow-hidden">
+                          <div className="px-4 py-3 border-b border-slate-400/15 bg-[#11192c] flex items-center justify-between">
+                            <h2 className="text-xs font-semibold text-white flex items-center gap-2">
+                              <Clock className="w-3.5 h-3.5 text-amber-400" />
+                              Where Users Spend Time (Pages &amp; Avg Duration)
+                            </h2>
+                            <span className="text-[11px] text-slate-400">
+                              {analyticsData?.topPages.length ?? 0} routes
+                            </span>
+                          </div>
+                          {(analyticsData?.topPages.length ?? 0) === 0 ? (
+                            <div className="p-8 text-center text-xs text-slate-400">
+                              No visitor activity recorded yet. Embed the tracker script above or click{" "}
+                              <strong>Simulate Sample Traffic</strong>.
+                            </div>
+                          ) : (
+                            <div tabIndex={0} role="region" aria-label="Top pages by time spent" className="table-wrapper border-0 rounded-none">
+                              <table className="sg-table">
+                                <thead>
+                                  <tr>
+                                    <th>Page Route</th>
+                                    <th>Views</th>
+                                    <th>Unique</th>
+                                    <th>Avg Time</th>
+                                    <th>Traffic Share</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {analyticsData?.topPages.map((pg) => (
+                                    <tr key={pg.path}>
+                                      <th className="font-mono text-xs text-sky-300">{pg.path}</th>
+                                      <td data-label="Views" className="tabular font-semibold text-white">
+                                        {pg.views}
+                                      </td>
+                                      <td data-label="Unique" className="tabular text-slate-300">
+                                        {pg.uniqueVisitors}
+                                      </td>
+                                      <td data-label="Avg Time" className="tabular font-medium text-emerald-300">
+                                        {formatDuration(pg.avgDurationMs)}
+                                      </td>
+                                      <td data-label="Share" className="w-36">
+                                        <div className="flex items-center gap-2">
+                                          <div className="flex-1 h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                                            <div
+                                              style={{ width: `${Math.max(4, pg.sharePct)}%` }}
+                                              className="h-full rounded-full bg-gradient-to-r from-teal-400 to-sky-400"
+                                            />
+                                          </div>
+                                          <span className="text-[11px] tabular text-slate-400 w-8 text-right">
+                                            {pg.sharePct}%
+                                          </span>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </section>
+
+                        <div className="lg:col-span-5 space-y-6">
+                          {/* Top Referrers */}
+                          <section className="rounded-xl border border-slate-400/15 bg-[#0d1322] overflow-hidden">
+                            <div className="px-4 py-3 border-b border-slate-400/15 bg-[#11192c] flex items-center gap-2">
+                              <Globe className="w-3.5 h-3.5 text-sky-400" />
+                              <h2 className="text-xs font-semibold text-white">Top Traffic Sources</h2>
+                            </div>
+                            <div className="divide-y divide-slate-400/10">
+                              {(analyticsData?.topReferrers.length ?? 0) === 0 ? (
+                                <div className="p-5 text-xs text-slate-400 text-center">No referrer data yet.</div>
+                              ) : (
+                                analyticsData?.topReferrers.map((rf) => (
+                                  <div key={rf.referrer} className="px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
+                                    <span className="font-mono text-slate-200 truncate">{rf.referrer}</span>
+                                    <span className="tabular text-slate-300 shrink-0">
+                                      {rf.visitors} visitors · <span className="text-sky-300">{rf.sharePct}%</span>
+                                    </span>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          </section>
+
+                          {/* Devices & Browsers */}
+                          <section className="rounded-xl border border-slate-400/15 bg-[#0d1322] overflow-hidden">
+                            <div className="px-4 py-3 border-b border-slate-400/15 bg-[#11192c] flex items-center gap-2">
+                              <Monitor className="w-3.5 h-3.5 text-indigo-400" />
+                              <h2 className="text-xs font-semibold text-white">Devices &amp; Browsers</h2>
+                            </div>
+                            <div className="p-4 space-y-3 text-xs">
+                              <div className="space-y-1.5">
+                                <div className="text-[11px] uppercase tracking-wider text-slate-400">Devices</div>
+                                {(analyticsData?.devices.length ?? 0) === 0 ? (
+                                  <div className="text-slate-500">No data yet.</div>
+                                ) : (
+                                  analyticsData?.devices.map((d) => (
+                                    <div key={d.device} className="flex items-center justify-between gap-2">
+                                      <span className="capitalize text-slate-200">{d.device}</span>
+                                      <span className="tabular text-slate-300">
+                                        {d.views} ({d.sharePct}%)
+                                      </span>
+                                    </div>
+                                  ))
+                                )}
+                              </div>
+                              <div className="border-t border-slate-400/10 pt-3 space-y-1.5">
+                                <div className="text-[11px] uppercase tracking-wider text-slate-400">Browsers</div>
+                                {(analyticsData?.browsers.length ?? 0) === 0 ? (
+                                  <div className="text-slate-500">No data yet.</div>
+                                ) : (
+                                  analyticsData?.browsers.map((b) => (
+                                    <div key={b.browser} className="flex items-center justify-between gap-2">
+                                      <span className="text-slate-200">{b.browser}</span>
+                                      <span className="tabular text-slate-300">
+                                        {b.views} ({b.sharePct}%)
+                                      </span>
+                                    </div>
+                                  ))
+                                )}
+                              </div>
+                            </div>
+                          </section>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
               {/* VIEW: API & SETTINGS */}
               {activeView === "connect" && (
                 <div className="space-y-6">
                   <div>
                     <h1 className="text-base font-semibold text-white">
-                      API Integration &amp; Asset Settings
+                      API Keys, Website Tracker &amp; Asset Settings
                     </h1>
                     <p className="text-xs text-slate-400">
-                      Manage scoped ingestion keys, fail-open SDK snippets, scan schedules, and
-                      detection thresholds.
+                      Secret <code className="font-mono text-sky-300">tw_live_...</code> backend keys for
+                      security telemetry + browser-safe{" "}
+                      <code className="font-mono text-teal-300">tw_trk_...</code> token for visitor analytics.
                     </p>
                   </div>
 
-                  {/* API Keys */}
+                  {/* Backend Security API Keys */}
                   <section className="rounded-xl border border-slate-400/15 bg-[#0d1322] overflow-hidden">
-                    <div className="px-4 py-3 border-b border-slate-400/15 bg-[#11192c] flex items-center justify-between gap-2">
+                    <div className="px-4 py-3 border-b border-slate-400/15 bg-[#11192c] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
-                        <h2 className="text-xs font-semibold text-white">Ingestion API Keys</h2>
+                        <h2 className="text-xs font-semibold text-white">
+                          Backend Security API Keys (<code className="font-mono text-sky-300">TRACEWARD_API_KEY</code>)
+                        </h2>
                         <p className="text-[11px] text-slate-400">
-                          SHA-256 hashed at rest · Endpoint{" "}
-                          <code className="font-mono text-sky-300">POST /api/v1/ingest</code>
+                          Server-only key (<code className="font-mono text-sky-300">tw_live_...</code>) · Header:{" "}
+                          <code className="font-mono text-slate-200">x-api-key</code> · SHA-256 hashed at rest
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={handleCreateKey}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white cursor-pointer"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        Generate Key
-                      </button>
+                      <form onSubmit={handleCreateKey} className="flex items-center gap-2">
+                        <input
+                          id="new-api-key-name"
+                          name="newApiKeyName"
+                          type="text"
+                          value={newKeyName}
+                          onChange={(e) => setNewKeyName(e.target.value)}
+                          placeholder="Key label (e.g. Production API)"
+                          maxLength={60}
+                          className="w-44 rounded-md border border-slate-400/20 bg-[#070b14] px-2.5 py-1.5 text-xs text-white placeholder-slate-500"
+                        />
+                        <button
+                          type="submit"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white shrink-0 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          Generate Key
+                        </button>
+                      </form>
                     </div>
                     <div className="divide-y divide-slate-400/10">
                       {assetDetail?.apiKeys.map((k) => (
@@ -3085,6 +3556,31 @@ app.use((req, res, next) => {
                         </div>
                       ))}
                     </div>
+                  </section>
+
+                  {/* Frontend Visitor Tracker Key */}
+                  <section className="rounded-xl border border-teal-500/25 bg-[#0d1322] p-4 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-xs font-semibold text-white">
+                          Public Website Tracker Key (<code className="font-mono text-teal-300">{trackerTokenHint}</code>)
+                        </h2>
+                        <p className="text-[11px] text-slate-400">
+                          Safe for client HTML &amp; Next.js layouts — measures daily/weekly/monthly visitors &amp; time spent per page.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyText(trackerScriptTag, "tracker-settings-tag")}
+                        className="px-3 py-1.5 rounded-md border border-teal-400/35 bg-teal-500/15 hover:bg-teal-500/25 text-xs font-medium text-teal-200 inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        {copiedId === "tracker-settings-tag" ? "Copied Script" : "Copy <script>"}
+                      </button>
+                    </div>
+                    <pre className="rounded-md border border-slate-400/20 bg-[#070b14] p-3 text-xs font-mono text-emerald-300 overflow-x-auto">
+                      {trackerScriptTag}
+                    </pre>
                   </section>
 
                   {/* SDK & cURL Tabs */}

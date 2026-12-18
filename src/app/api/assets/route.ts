@@ -4,7 +4,7 @@ import { z } from "zod";
 import { requireAuthUser } from "@/lib/auth";
 import { getDb, withTransaction } from "@/lib/db";
 import { ensureBackgroundScheduler } from "@/lib/scheduler";
-import { generateApiKey, errorResponse, HttpError, newId } from "@/lib/security";
+import { generateApiKey, generateTrackingToken, errorResponse, HttpError, newId } from "@/lib/security";
 import { assertSafePublicUrl } from "@/lib/ssrf";
 
 const CreateAssetSchema = z.object({
@@ -92,6 +92,7 @@ export async function POST(request: Request) {
     const nowIso = new Date().toISOString();
     const assetId = newId("ast");
     const verifyToken = `tw-verify-${crypto.randomBytes(12).toString("hex")}`;
+    const trackingToken = generateTrackingToken();
     const webhookSecret = `whsec_${crypto.randomBytes(20).toString("hex")}`;
     const { rawKey, keyPrefix, keyHash } = generateApiKey();
     const keyId = newId("key");
@@ -100,8 +101,8 @@ export async function POST(request: Request) {
       await tx
         .prepare(
           `INSERT INTO assets
-           (id, workspace_id, name, asset_type, base_url, hostname, stack_type, verify_token, security_score, webhook_url, webhook_secret, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, ?)`
+           (id, workspace_id, name, asset_type, base_url, hostname, stack_type, verify_token, tracking_token, security_score, webhook_url, webhook_secret, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, ?)`
         )
         .run(
           assetId,
@@ -112,6 +113,7 @@ export async function POST(request: Request) {
           parsedUrl.hostname.toLowerCase(),
           parsed.data.stackType,
           verifyToken,
+          trackingToken,
           webhookUrl,
           webhookSecret,
           nowIso

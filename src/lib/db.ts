@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Pool, type PoolClient, types } from "pg";
@@ -220,6 +221,7 @@ const SCHEMA_STATEMENTS: string[] = [
     verification_method TEXT,
     sdk_connected_at TEXT,
     pages_crawled_count INTEGER NOT NULL DEFAULT 0,
+    tracking_token TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
   )`,
@@ -336,6 +338,23 @@ const SCHEMA_STATEMENTS: string[] = [
     expires_at TEXT,
     created_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS page_visits (
+    id TEXT PRIMARY KEY,
+    asset_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    visitor_hash TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    referrer TEXT,
+    device_type TEXT NOT NULL DEFAULT 'desktop',
+    browser TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    is_entry INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_users_created ON users(created_at ASC)`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash)`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)`,
@@ -349,6 +368,8 @@ const SCHEMA_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_outbox_ws_created ON alert_outbox(workspace_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_logs(actor_user_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_visits_asset_created ON page_visits(asset_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_visits_asset_session ON page_visits(asset_id, session_id)`,
 ];
 
 const COLUMN_MIGRATIONS: Array<[table: string, column: string, definition: string]> = [
@@ -370,6 +391,7 @@ const COLUMN_MIGRATIONS: Array<[table: string, column: string, definition: strin
   ["assets", "verification_method", "TEXT"],
   ["assets", "sdk_connected_at", "TEXT"],
   ["assets", "pages_crawled_count", "INTEGER NOT NULL DEFAULT 0"],
+  ["assets", "tracking_token", "TEXT"],
 ];
 
 async function initSchema(client: DbClient): Promise<void> {
@@ -402,6 +424,18 @@ async function initSchema(client: DbClient): Promise<void> {
   await client.exec(
     "CREATE INDEX IF NOT EXISTS idx_assets_report_token ON assets(public_report_token)"
   );
+  await client.exec(
+    "CREATE INDEX IF NOT EXISTS idx_assets_tracking_token ON assets(tracking_token)"
+  );
+
+  // Ensure every existing asset has a browser-safe tw_trk_ tracking token
+  const missingTrackers = await client
+    .prepare("SELECT id FROM assets WHERE tracking_token IS NULL OR tracking_token = ''")
+    .all<{ id: string }>();
+  for (const row of missingTrackers) {
+    const token = `tw_trk_${crypto.randomBytes(16).toString("base64url")}`;
+    await client.prepare("UPDATE assets SET tracking_token = ? WHERE id = ?").run(token, row.id);
+  }
 
   const adminCountRow = await client
     .prepare("SELECT COUNT(*) AS cnt FROM users WHERE is_platform_admin = 1")

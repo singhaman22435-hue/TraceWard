@@ -35,8 +35,12 @@ export async function POST(request: Request) {
     }
 
     const rawKey = extractApiKey(request.headers);
-    if (!rawKey || !rawKey.startsWith("sg_live_") || rawKey.length > 128) {
-      throw new HttpError(401, "Valid API key required (x-api-key header).", "INVALID_API_KEY");
+    if (
+      !rawKey ||
+      (!rawKey.startsWith("tw_live_") && !rawKey.startsWith("sg_live_")) ||
+      rawKey.length > 128
+    ) {
+      throw new HttpError(401, "Valid API key required (x-api-key: tw_live_... header).", "INVALID_API_KEY");
     }
 
     const keyHash = sha256Hex(rawKey);
