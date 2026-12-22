@@ -118,8 +118,8 @@ export async function POST(
     await db
       .prepare(
         `INSERT INTO load_test_runs
-         (id, asset_id, workspace_id, source, target_path, peak_concurrency, total_requests, success_count, rate_limited_count, error_count, max_rps, estimated_users, p50_ms, p95_ms, p99_ms, cache_hit_ratio, status_note, stages_json, created_at)
-         VALUES (?, ?, ?, 'cloud_ramp', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, asset_id, workspace_id, source, target_path, peak_concurrency, total_requests, success_count, rate_limited_count, blocked_count, error_count, max_rps, estimated_users, p50_ms, p95_ms, p99_ms, cache_hit_ratio, status_note, stages_json, created_at)
+         VALUES (?, ?, ?, 'cloud_ramp', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         runId,
@@ -130,6 +130,7 @@ export async function POST(
         summary.totalRequests,
         summary.successCount,
         summary.rateLimitedCount,
+        summary.blockedCount,
         summary.errorCount,
         summary.maxRps,
         summary.estimatedUsers,

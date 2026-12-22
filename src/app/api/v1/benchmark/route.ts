@@ -11,6 +11,7 @@ const CliStageSchema = z.object({
   requests: z.number().int().min(1).max(5_000_000),
   successCount: z.number().int().min(0),
   rateLimitedCount: z.number().int().min(0).default(0),
+  blockedCount: z.number().int().min(0).default(0),
   errorCount: z.number().int().min(0).default(0),
   durationMs: z.number().int().min(1).max(3_600_000),
   rps: z.number().int().min(0).max(1_000_000),
@@ -26,6 +27,7 @@ const CliBenchmarkSchema = z.object({
   totalRequests: z.number().int().min(1).max(5_000_000),
   successCount: z.number().int().min(0),
   rateLimitedCount: z.number().int().min(0).default(0),
+  blockedCount: z.number().int().min(0).default(0),
   errorCount: z.number().int().min(0).default(0),
   maxRps: z.number().int().min(0).max(1_000_000),
   p50Ms: z.number().int().min(0).max(120_000),
@@ -94,6 +96,7 @@ export async function POST(request: Request) {
       estimatedUsers,
       p95Ms: d.p95Ms,
       rateLimitedCount: d.rateLimitedCount,
+      blockedCount: d.blockedCount,
       errorCount: d.errorCount,
       totalRequests: d.totalRequests,
       cacheHitRatio: d.cacheHitRatio,
@@ -108,8 +111,8 @@ export async function POST(request: Request) {
     await db
       .prepare(
         `INSERT INTO load_test_runs
-         (id, asset_id, workspace_id, source, target_path, peak_concurrency, total_requests, success_count, rate_limited_count, error_count, max_rps, estimated_users, p50_ms, p95_ms, p99_ms, cache_hit_ratio, status_note, stages_json, created_at)
-         VALUES (?, ?, ?, 'cli_runner', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, asset_id, workspace_id, source, target_path, peak_concurrency, total_requests, success_count, rate_limited_count, blocked_count, error_count, max_rps, estimated_users, p50_ms, p95_ms, p99_ms, cache_hit_ratio, status_note, stages_json, created_at)
+         VALUES (?, ?, ?, 'cli_runner', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         runId,
@@ -120,6 +123,7 @@ export async function POST(request: Request) {
         d.totalRequests,
         d.successCount,
         d.rateLimitedCount,
+        d.blockedCount,
         d.errorCount,
         d.maxRps,
         estimatedUsers,

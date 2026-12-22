@@ -102,6 +102,19 @@ describe("Capacity & Load Benchmark Engine and CLI Sync", () => {
     expect(broken.stages[1].haltedByCircuitBreaker).toBe(true);
     expect(broken.peakConcurrency).toBe(15);
     expect(broken.errorCount).toBe(45);
+
+    // WAF / Cloudflare 403 block is tracked separately from 5xx crashes
+    const wafBlocked = await runSafeStepRampBenchmark({
+      baseUrl: "https://perf.example.com",
+      targetPath: "/",
+      maxConcurrency: 30,
+      requester: async () => ({ status: 403, latencyMs: 85, cacheHit: false }),
+    });
+    expect(wafBlocked.stages.length).toBe(1);
+    expect(wafBlocked.stages[0].haltedByCircuitBreaker).toBe(true);
+    expect(wafBlocked.blockedCount).toBe(25);
+    expect(wafBlocked.errorCount).toBe(0);
+    expect(wafBlocked.statusNote).toContain("Edge WAF / bot protection blocked");
   });
 
   it("accepts high-scale CLI benchmark reports via tw_live_ API key and persists load_test_runs", async () => {

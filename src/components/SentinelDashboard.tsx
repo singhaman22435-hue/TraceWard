@@ -271,6 +271,7 @@ interface LoadTestStageRow {
   requests: number;
   successCount: number;
   rateLimitedCount: number;
+  blockedCount?: number;
   errorCount: number;
   durationMs: number;
   rps: number;
@@ -289,6 +290,7 @@ interface LoadTestRunRow {
   total_requests: number;
   success_count: number;
   rate_limited_count: number;
+  blocked_count?: number;
   error_count: number;
   max_rps: number;
   estimated_users: number;
@@ -1606,7 +1608,7 @@ const CONCURRENCY = ${cliVirtualUsers};
 const TOTAL_REQUESTS = ${cliVirtualUsers * 4};
 const API_KEY = process.env.TRACEWARD_API_KEY || "";
 
-let cursor = 0, ok = 0, rl = 0, err = 0;
+let cursor = 0, ok = 0, rl = 0, waf = 0, err = 0;
 const lat = [];
 const t0 = performance.now();
 
@@ -1618,6 +1620,7 @@ await Promise.all(Array.from({ length: Math.min(CONCURRENCY, 500) }, async () =>
       const r = await fetch(TARGET, { signal: AbortSignal.timeout(8000) });
       lat.push(Math.round(performance.now() - s));
       if (r.status === 429) rl++;
+      else if (r.status === 401 || r.status === 403) waf++;
       else if (r.ok || r.status < 400) ok++;
       else err++;
     } catch { lat.push(Math.round(performance.now() - s)); err++; }
@@ -1627,7 +1630,7 @@ await Promise.all(Array.from({ length: Math.min(CONCURRENCY, 500) }, async () =>
 lat.sort((a, b) => a - b);
 const p = (q) => lat[Math.min(lat.length - 1, Math.floor((q / 100) * lat.length))] || 0;
 const rps = Math.max(1, Math.round((TOTAL_REQUESTS / Math.max(1, performance.now() - t0)) * 1000));
-const payload = { targetPath: "${loadTestPath.startsWith("/") ? loadTestPath : `/${loadTestPath}`}", peakConcurrency: CONCURRENCY, totalRequests: TOTAL_REQUESTS, successCount: ok, rateLimitedCount: rl, errorCount: err, maxRps: rps, p50Ms: p(50), p95Ms: p(95), p99Ms: p(99) };
+const payload = { targetPath: "${loadTestPath.startsWith("/") ? loadTestPath : `/${loadTestPath}`}", peakConcurrency: CONCURRENCY, totalRequests: TOTAL_REQUESTS, successCount: ok, rateLimitedCount: rl, blockedCount: waf, errorCount: err, maxRps: rps, p50Ms: p(50), p95Ms: p(95), p99Ms: p(99) };
 console.log("Capacity Report:", payload);
 if (API_KEY) {
   const up = await fetch(REPORT_URL, { method: "POST", headers: { "content-type": "application/json", "x-api-key": API_KEY }, body: JSON.stringify(payload) });
@@ -3731,7 +3734,7 @@ export default function () {
                                   {okRate}%
                                 </div>
                                 <div className="text-[11px] text-slate-400 mt-0.5 tabular">
-                                  {latest.rate_limited_count} 429s · {latest.error_count} err
+                                  {latest.rate_limited_count} 429s · {latest.blocked_count ?? 0} WAF · {latest.error_count} err
                                 </div>
                               </div>
                               <div className="rounded-xl border border-violet-500/30 bg-[#0d1322] p-4 col-span-2 sm:col-span-1">
@@ -3793,6 +3796,7 @@ export default function () {
                                       <div className="text-[11px] text-slate-400 tabular">
                                         {st.successCount}/{st.requests} ok
                                         {st.rateLimitedCount > 0 ? ` · ${st.rateLimitedCount} 429s` : ""}
+                                        {(st.blockedCount ?? 0) > 0 ? ` · ${st.blockedCount} WAF` : ""}
                                         {st.errorCount > 0 ? ` · ${st.errorCount} err` : ""}
                                       </div>
                                       {st.haltedByCircuitBreaker && (

@@ -365,6 +365,7 @@ const SCHEMA_STATEMENTS: string[] = [
     total_requests INTEGER NOT NULL,
     success_count INTEGER NOT NULL,
     rate_limited_count INTEGER NOT NULL DEFAULT 0,
+    blocked_count INTEGER NOT NULL DEFAULT 0,
     error_count INTEGER NOT NULL DEFAULT 0,
     max_rps INTEGER NOT NULL DEFAULT 0,
     estimated_users INTEGER NOT NULL DEFAULT 0,
@@ -416,6 +417,7 @@ const COLUMN_MIGRATIONS: Array<[table: string, column: string, definition: strin
   ["assets", "sdk_connected_at", "TEXT"],
   ["assets", "pages_crawled_count", "INTEGER NOT NULL DEFAULT 0"],
   ["assets", "tracking_token", "TEXT"],
+  ["load_test_runs", "blocked_count", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 async function initSchema(client: DbClient): Promise<void> {

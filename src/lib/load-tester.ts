@@ -5,6 +5,7 @@ export interface LoadStageResult {
   requests: number;
   successCount: number;
   rateLimitedCount: number;
+  blockedCount: number;
   errorCount: number;
   durationMs: number;
   rps: number;
@@ -22,6 +23,7 @@ export interface LoadBenchmarkSummary {
   totalRequests: number;
   successCount: number;
   rateLimitedCount: number;
+  blockedCount: number;
   errorCount: number;
   maxRps: number;
   estimatedUsers: number;
@@ -82,6 +84,7 @@ export function diagnoseCapacityBottleneck(params: {
   estimatedUsers: number;
   p95Ms: number;
   rateLimitedCount: number;
+  blockedCount: number;
   errorCount: number;
   totalRequests: number;
   cacheHitRatio: number;
@@ -90,7 +93,11 @@ export function diagnoseCapacityBottleneck(params: {
 }): string {
   const errPct = params.totalRequests > 0 ? (params.errorCount / params.totalRequests) * 100 : 0;
   const rlPct = params.totalRequests > 0 ? (params.rateLimitedCount / params.totalRequests) * 100 : 0;
+  const blockedPct = params.totalRequests > 0 ? (params.blockedCount / params.totalRequests) * 100 : 0;
 
+  if (blockedPct >= 30 && errPct < 15) {
+    return `Edge WAF / bot protection blocked ${Math.round(blockedPct)}% of automated cloud probes (HTTP 401/403) at ${params.peakConcurrency} concurrent workers. Your firewall is actively blocking bots — allowlist TraceWard or run the Local CLI Runner against your origin/staging URL to measure backend RPS.`;
+  }
   if (errPct >= 15) {
     return `Server saturated near ${params.peakConcurrency} concurrent connections (${Math.round(errPct)}% 5xx/timeout errors). Add horizontal scaling, DB pooling, or edge caching before launching big campaigns.`;
   }
@@ -173,6 +180,7 @@ export async function runSafeStepRampBenchmark(params: {
   let totalRequests = 0;
   let totalSuccess = 0;
   let totalRateLimited = 0;
+  let totalBlocked = 0;
   let totalErrors = 0;
   let totalCacheHits = 0;
   let maxStableRps = 0;
@@ -183,6 +191,7 @@ export async function runSafeStepRampBenchmark(params: {
     const latencies: number[] = [];
     let successCount = 0;
     let rateLimitedCount = 0;
+    let blockedCount = 0;
     let errorCount = 0;
     let cacheHits = 0;
     let cursor = 0;
@@ -200,6 +209,8 @@ export async function runSafeStepRampBenchmark(params: {
           successCount++;
         } else if (r.status === 429) {
           rateLimitedCount++;
+        } else if (r.status === 401 || r.status === 403) {
+          blockedCount++;
         } else {
           errorCount++;
         }
@@ -217,13 +228,15 @@ export async function runSafeStepRampBenchmark(params: {
     totalRequests += stage.requests;
     totalSuccess += successCount;
     totalRateLimited += rateLimitedCount;
+    totalBlocked += blockedCount;
     totalErrors += errorCount;
     totalCacheHits += cacheHits;
     peakReached = stage.concurrency;
 
     const errRatio = errorCount / stage.requests;
     const rlRatio = rateLimitedCount / stage.requests;
-    const shouldBreak = errRatio >= 0.15 || rlRatio >= 0.3 || p95Ms >= 2500;
+    const blockedRatio = blockedCount / stage.requests;
+    const shouldBreak = errRatio >= 0.15 || rlRatio >= 0.3 || blockedRatio >= 0.3 || p95Ms >= 2500;
 
     if (!shouldBreak && rps > maxStableRps) {
       maxStableRps = rps;
@@ -234,6 +247,7 @@ export async function runSafeStepRampBenchmark(params: {
       requests: stage.requests,
       successCount,
       rateLimitedCount,
+      blockedCount,
       errorCount,
       durationMs: stageDurationMs,
       rps,
@@ -267,6 +281,7 @@ export async function runSafeStepRampBenchmark(params: {
     estimatedUsers,
     p95Ms,
     rateLimitedCount: totalRateLimited,
+    blockedCount: totalBlocked,
     errorCount: totalErrors,
     totalRequests,
     cacheHitRatio,
@@ -281,6 +296,7 @@ export async function runSafeStepRampBenchmark(params: {
     totalRequests,
     successCount: totalSuccess,
     rateLimitedCount: totalRateLimited,
+    blockedCount: totalBlocked,
     errorCount: totalErrors,
     maxRps: maxStableRps,
     estimatedUsers,
